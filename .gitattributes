@@ -1,0 +1,7 @@
+# Exclude copied/vendored web UI assets from GitHub language statistics.
+rust/assets/** linguist-vendored linguist-detectable=false
+# Frozen original test harness/fixtures are verification data, not shipped implementation.
+tests/** linguist-detectable=false
+examples/** linguist-detectable=false
+# Docs/assets include the README banner.
+docs/** linguist-detectable=false

@@ -1,0 +1,493 @@
+/*
+ * Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The overview page of a run: the sky over the whole window, and over it a bar at the top (the mark, the project,
+   the run's state, the way to the detailed page) and the run's progress at the bottom. The bars have no rule and
+   no box: the sky goes on under them and fades. Every color is one of the theme's names (theme.css); the light of
+   the sky itself is drawn by run-sky.js. The pill, the button and the spinner are the run page's recipes
+   (run-dashboard.css), so that the two pages read as one. */
+html, body { height: 100%; }
+/* Han characters take neither the tight tracking of a display line nor the wide one of a label. */
+:lang(zh) .ov-title, :lang(zh) .ov-line.s-mapping, :lang(zh) .ov-card-title { letter-spacing: 0; }
+:lang(zh) .ov-table thead th { letter-spacing: .02em; }
+body.ov { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: [top] auto [stage] minmax(0, 1fr) [foot] auto [end];
+  height: 100vh; height: 100dvh; overflow: hidden; }
+.ov-skybox { grid-column: 1; grid-row: top / end; position: relative; min-height: 0; overflow: hidden; }
+.ov-sky { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+
+/* ----- the top bar ----- */
+.ov-top { grid-column: 1; grid-row: top; position: relative; z-index: 2; display: flex; align-items: center; gap: 16px; height: 60px; padding: 0 28px; min-width: 0;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 86%, transparent) 40%, transparent); }
+.ov-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink);
+  font-family: var(--serif); font-weight: var(--serif-display-weight); font-size: var(--text-8); letter-spacing: var(--tracking-display);
+  font-variation-settings: "opsz" var(--serif-display-opsz); }
+.ov-time { flex: none; font-family: var(--mono); font-size: var(--text-2); letter-spacing: var(--tracking-small); white-space: nowrap; color: var(--ink-3);
+  font-variant-numeric: tabular-nums; }
+.ov-time:empty { display: none; }
+.ov-time i { font-style: normal; }
+.ov-time b { font-weight: 400; color: var(--ink-2); }
+.ov-grow { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 7px; flex: none; padding: 3px 11px; border-radius: var(--radius-pill);
+  font-family: var(--mono); font-size: var(--text-2); font-weight: 500; letter-spacing: var(--tracking-small); white-space: nowrap;
+  background: var(--panel-2); color: var(--ink-2); border: 1px solid var(--line); }
+.pill:empty { visibility: hidden; }
+.pill.active { background: var(--info-soft); color: var(--info-text); border-color: var(--info-line); }
+.pill.done { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+.pill.gap, .pill.paused { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-line); }
+.pill.failed { background: var(--bad-soft); color: var(--bad-text); border-color: var(--bad-line); }
+.pill.gap.quiet { background: transparent; }
+.spin { width: 11px; height: 11px; border-radius: 50%; border: 2px solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor; animation: ov-spin .9s linear infinite; }
+@keyframes ov-spin { to { transform: rotate(360deg); } }
+.button { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 6px 15px; border-radius: var(--radius-pill); cursor: pointer;
+  font-family: inherit; font-weight: 600; font-size: var(--text-3); line-height: 1.5; white-space: nowrap;
+  background: transparent; color: var(--ink); border: 1px solid var(--line-strong); text-decoration: none; }
+.button:hover { border-color: var(--gray-10); background: var(--gray-a2); }
+.button:disabled { opacity: .55; cursor: default; }
+/* The two ways out of the sky stand together and are of one make: the list is the quieter of the two. */
+.ov-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+/* Finding a capability: a box among the ways out of the sky, with how many it found. */
+.ov-finder { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.ov-finder[hidden] { display: none; }
+.ov-find { width: 170px; padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--line); background: var(--gray-a2); color: var(--ink);
+  font: inherit; font-size: var(--text-3); outline: none; transition: width .2s ease, border-color .15s; }
+.ov-find::placeholder { color: var(--ink-3); }
+.ov-find:hover { border-color: var(--gray-9); }
+.ov-find:focus { width: 230px; border-color: var(--info-line); background: var(--gray-a3); }
+.ov-found { order: -1; font-family: var(--mono); font-size: var(--text-2); letter-spacing: var(--tracking-small); white-space: nowrap; color: var(--ink-3); }
+.ov-found:empty { display: none; }
+/* What is done to the sky itself, at its corner: "3D | 2D" lays it flat as the tree and back, "Static" lets it
+   stand still, and the way back to the whole tree is there while the sky is zoomed or frames a part of it. */
+.ov-tools { position: absolute; left: 28px; top: 6px; z-index: 3; display: flex; gap: 8px; pointer-events: auto; }
+.ov-tools[hidden], .ov-tools .button[hidden] { display: none; }
+.ov-tools .button { background: color-mix(in srgb, var(--bg) 70%, transparent); }
+.ov-tools .button.quiet[aria-pressed="true"] { background: var(--gray-a3); }
+/* One button of two words: the one that is on is the bright one. */
+.ov-tools .button.ov-flat, .ov-tools .button.ov-flat[aria-pressed="true"] { gap: 0; padding: 3px; background: color-mix(in srgb, var(--bg) 70%, transparent); }
+.ov-flat span { padding: 3px 11px; border-radius: var(--radius-pill); color: var(--ink-3); font-variant-numeric: tabular-nums; transition: color .15s, background .15s; }
+.ov-flat span.on { color: var(--ink); background: var(--gray-a4); }
+.ov-flat:hover span:not(.on) { color: var(--ink-2); }
+.listing .ov-tools, body[data-scene="select"] .ov-tools, body[data-scene="mapping"] .ov-tools { display: none; }
+.button.quiet { font-weight: 500; color: var(--ink-2); border-color: var(--line); }
+.button.quiet:hover { color: var(--ink); }
+.button.quiet[aria-pressed="true"] { color: var(--ink); background: var(--gray-a3); border-color: var(--line-strong); }
+
+/* ----- the stage: what stands over the sky between the bars. The pointer goes through it to the sky except
+   where something of the page lies. ----- */
+.ov-stage { grid-column: 1; grid-row: stage; position: relative; z-index: 1; min-height: 0; pointer-events: none; }
+.listing .ov-sky, .listing .ov-tree, .listing .ov-more, .listing .ov-line, .listing .ov-card { visibility: hidden; }
+
+/* The scene's one line: in the middle while the repository is mapped, at the foot of the sky otherwise. */
+.ov-line { position: absolute; left: 50%; bottom: 20px; z-index: 2; transform: translateX(-50%); margin: 0; width: max-content; max-width: min(92%, 780px);
+  text-align: center; pointer-events: none; font-family: var(--mono); font-size: var(--text-4); line-height: 1.5; letter-spacing: var(--tracking-small); color: var(--ink-2); }
+/* How long what the line says has been going on, written after the sentence (the page keeps it out of the line's text). */
+.ov-line > span[data-time]::after { content: attr(data-time); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+/* While the repository is mapped: a mark for each step of the discovery under the sentence, and the run's time under them. */
+.ov-steps { display: flex; justify-content: center; gap: 10px; margin: 18px 0 0; padding: 0; list-style: none; }
+.ov-steps li { width: 26px; height: 3px; border-radius: 2px; background: var(--gray-a5); }
+.ov-steps li.s-done { background: var(--gray-11); }
+.ov-steps li.s-skipped { background: var(--gray-8); }
+.ov-steps li.s-failed { background: var(--bad); }
+.ov-steps li.s-active { background: var(--info); animation: ov-step 1.6s ease-in-out infinite; }
+@keyframes ov-step { 50% { opacity: .35; } }
+.ov-line.s-mapping[data-time]::after { content: attr(data-time); display: block; margin-top: 12px; font-family: var(--mono); font-size: var(--text-2);
+  letter-spacing: var(--tracking-small); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.ov-line.s-mapping { top: 50%; bottom: auto; transform: translate(-50%, -50%); font-family: var(--serif); font-size: var(--text-7);
+  letter-spacing: var(--tracking-tight); color: var(--ink-2); }
+.ov-line.s-done { font-family: var(--sans); font-size: var(--text-5); letter-spacing: 0; color: var(--ink); }
+.ov-facts { position: absolute; left: 50%; bottom: 64px; z-index: 2; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 36px;
+  width: max-content; max-width: min(94%, 900px); pointer-events: none; }
+.ov-facts[hidden] { display: none; }
+.ov-fact { display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: center; }
+.ov-fact i { font-style: normal; font-family: var(--mono); font-size: var(--text-1); letter-spacing: var(--tracking-wide); text-transform: uppercase; color: var(--ink-3); }
+.ov-fact b { font-weight: 500; font-size: var(--text-5); color: var(--ink); font-variant-numeric: tabular-nums; }
+.listing .ov-facts { visibility: hidden; }
+.ov-line.t-ok span { color: var(--ok-text); }
+.ov-line.t-warn span { color: var(--warn-text); }
+.ov-line.t-bad span { color: var(--bad-text); }
+/* What the sky says where it has no tree to draw: a job whose plan and function graph cannot be read. */
+.ov-void { position: absolute; left: 50%; top: 44%; z-index: 2; transform: translate(-50%, -50%); margin: 0; width: max-content; max-width: min(88%, 560px);
+  text-align: center; pointer-events: none; font-family: var(--sans); font-size: var(--text-4); line-height: 1.55; color: var(--ink-3); }
+.ov-void span { display: block; }
+.ov-void .ov-link { display: inline-block; margin: 12px 0 0; }
+.listing .ov-void { visibility: hidden; }
+.ov-link { margin-left: 14px; pointer-events: auto; color: var(--ink); text-decoration: underline; text-decoration-color: var(--gray-8); text-underline-offset: 3px; }
+.ov-link:hover { text-decoration-color: currentColor; }
+
+/* A run that waits for its owner: what it waits for, and the way to the page that takes the answer. */
+.ov-notice { position: absolute; top: 18px; left: 50%; z-index: 4; transform: translateX(-50%); display: flex; align-items: center; gap: 16px;
+  width: max-content; max-width: min(92%, 760px); padding: 11px 14px 11px 16px; border-radius: var(--radius);
+  background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn-text); box-shadow: var(--shadow); }
+.ov-notice p { margin: 0; font-size: var(--text-4); }
+.ov-notice.lost { background: var(--bad-soft); border-color: var(--bad-line); color: var(--bad-text); }
+.ov-notice[hidden], .ov-select[hidden], .ov-list[hidden], .ov-card[hidden], .ov-line[hidden], .ov-row[hidden], .ov-panel[hidden], .ov-notes[hidden] { display: none; }
+
+/* ----- the selection: the presets and Submit over the flat tree, a row for every capability ----- */
+.ov-notice, .ov-list, .ov-more { pointer-events: auto; }
+.ov-select { position: absolute; left: 0; right: 0; top: 0; z-index: 3; padding: 10px 28px 8px; pointer-events: auto;
+  background: linear-gradient(to bottom, var(--bg) 72%, transparent); }
+body[data-scene="select"] .ov-top { background: var(--bg); }
+body[data-scene="select"] .ov-foot { background: linear-gradient(to top, var(--bg) 78%, transparent); }
+/* A run's tree laid flat reads as the selection's does: its rows pass under solid bars, not under a fading sky. */
+body.flat .ov-top { background: var(--bg); }
+body.flat .ov-foot { background: linear-gradient(to top, var(--bg) 78%, transparent); }
+.ov-select-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+/* On a wide stage the bar is one row whose middle gives way: the presets, how much is kept, the counts (which wrap in
+   their own place), and Submit at its end, where it stays. */
+@media (min-width: 641px) {
+  .ov-select-bar { display: grid; grid-auto-flow: column; grid-template-columns: auto auto minmax(0, 1fr); grid-auto-columns: auto; }
+  .ov-select-bar .ov-grow { display: none; }
+  .ov-select-bar .ov-submit { justify-self: end; }
+}
+.ov-under { display: flex; align-items: baseline; gap: 16px; min-height: 0; }
+.ov-under .ov-said { flex: 1 1 auto; min-width: 0; }
+.ov-under .ov-key { margin-left: auto; }
+.ov-under .ov-key:not([hidden]) ~ .ov-key { margin-left: 0; }
+.ov-key[hidden] { display: none; }
+.ov-presets { display: inline-flex; gap: 6px; }
+.ov-chip { padding: 5px 13px; border-radius: var(--radius-pill); cursor: pointer; font: inherit; font-size: var(--text-3); font-weight: 500;
+  background: color-mix(in srgb, var(--bg) 70%, transparent); color: var(--ink-2); border: 1px solid var(--line-strong); }
+.ov-chip:hover { color: var(--ink); border-color: var(--gray-10); }
+.ov-chip[aria-pressed="true"] { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+.ov-chip:disabled { opacity: .45; cursor: default; color: var(--ink-2); border-color: var(--line-strong); }
+.ov-kept { font-family: var(--mono); font-size: var(--text-2); letter-spacing: var(--tracking-small); color: var(--ink-2); }
+.ov-kept span { white-space: nowrap; }
+/* How much of the code the selection keeps: the number an owner chooses by, as a bar and a share that move with every tick. */
+.ov-meter { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.ov-meter[hidden] { display: none; }
+.ov-meter-bar { position: relative; width: 132px; height: 6px; border-radius: 3px; background: var(--gray-a4); overflow: hidden; }
+.ov-meter-bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; border-radius: 3px; background: var(--ok); transition: width .3s ease; }
+/* Of what is kept, the part that stays as the original's code: the end of the bar, in the color of such code. */
+.ov-meter-bar i.held { width: 0; border-radius: 0 3px 3px 0; background: var(--info); transition: width .3s ease, left .3s ease; }
+.ov-meter b { font-weight: 600; font-size: var(--text-4); color: var(--ink); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* What a lock on a row means. */
+.ov-key { display: inline-flex; align-items: center; gap: 7px; flex: none; font-size: var(--text-2); color: var(--ink-3); white-space: nowrap; }
+.ov-key .ov-lock { display: inline-block; margin-left: 0; }
+/* How many notes the selection page shows before Submit, and the way to them; yellow where one of them holds a submission back. */
+.ov-notes { padding: 2px 10px; border-radius: var(--radius-pill); font-family: var(--mono); font-size: var(--text-2); text-decoration: none; white-space: nowrap;
+  background: var(--panel-2); color: var(--ink-2); border: 1px solid var(--line-strong); }
+.ov-notes:hover { color: var(--ink); border-color: var(--gray-10); }
+.ov-notes.holds { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-line); }
+.ov-notes.holds:hover { color: var(--warn-text); border-color: var(--warn); }
+.button.ov-submit { background: var(--gray-12); color: var(--gray-1); border-color: var(--gray-12); }
+.button.ov-submit:hover { background: var(--gray-11); border-color: var(--gray-11); }
+.ov-said { min-height: 1.4em; margin: 5px 0 0; font-size: var(--text-2); color: var(--ink-3); }
+/* What follows a Submit (execution.js writes it) has a place of its own and never hangs over the tree. On a wide
+   stage (body.sided: the page says so) it stands at the head of the column the tree keeps free at its right, the
+   card under it. On a narrower one it stands under the selection's controls and the tree starts below it. What
+   holds a Submit back before it is pressed is a short strip under the controls, on every stage. */
+.ov-panel { max-height: 38vh; margin: 8px 0 2px; padding: 14px 16px; overflow: auto; box-sizing: border-box;
+  border-radius: var(--radius); background: var(--panel); border: 1px solid var(--line-strong); font-size: var(--text-3); color: var(--ink-2); }
+.sided .ov-panel:not(.gate) { position: absolute; right: 28px; top: calc(100% + 8px); z-index: 2; width: 300px; max-height: 56vh; margin: 0; box-shadow: var(--shadow); }
+/* The agent's panel (run-overview.js drawAgent): a switch that shows the ways it suggests, each a button that puts
+   a whole selection in place, the agent's reply, and a line that takes a message. It stands where what follows a
+   Submit stands, and gives way to it. Quiet: the tree is the page; this is a way to fill it. */
+.ov-agent { max-height: 42vh; margin: 8px 0 2px; padding: 0 14px; overflow: auto; box-sizing: border-box;
+  border-radius: var(--radius); background: var(--panel); border: 1px solid var(--line-strong); font-size: var(--text-3); color: var(--ink-2); }
+.ov-agent[hidden] { display: none; }
+.sided .ov-agent { position: absolute; right: 28px; top: calc(100% + 8px); z-index: 2; width: 300px; max-height: 60vh; margin: 0; box-shadow: var(--shadow); }
+/* The switch and the line that takes a message stay in reach while the ways and a long reply scroll between them. */
+.ov-agent-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 0 8px; background: var(--panel); }
+.ov-agent .ov-agent-head + * { margin-top: 2px; }
+.ov-switch { position: relative; display: inline-flex; align-items: center; gap: 9px; cursor: pointer; color: var(--ink); font-weight: 500; }
+.ov-switch-box { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+.ov-switch-knob { position: relative; flex: none; width: 28px; height: 16px; border-radius: 8px; background: var(--gray-6); transition: background .15s ease; }
+.ov-switch-knob::after { content: ""; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--gray-12); transition: transform .15s ease; }
+.ov-switch-box:checked + .ov-switch-knob { background: var(--ok); }
+.ov-switch-box:checked + .ov-switch-knob::after { transform: translateX(12px); }
+.ov-switch-box:focus-visible + .ov-switch-knob { outline: 2px solid var(--info); outline-offset: 2px; }
+.ov-switch-box:disabled + .ov-switch-knob { opacity: .6; }
+.ov-again { padding: 0; border: 0; background: none; cursor: pointer; font: inherit; font-size: var(--text-2); color: var(--ink-3); text-decoration: underline; text-underline-offset: 3px; }
+.ov-again:hover { color: var(--ink); }
+.ov-agent-hint, .ov-agent-wait, .ov-agent-reply, .ov-agent-note, .ov-agent-error { margin: 10px 0 0; line-height: 1.5; }
+.ov-agent-hint { font-size: var(--text-2); color: var(--ink-3); }
+.ov-agent-wait { display: flex; align-items: center; gap: 8px; }
+.ov-agent-reply { max-height: 9.5em; overflow: auto; white-space: pre-wrap; color: var(--ink); }
+.ov-agent-note { font-size: var(--text-2); color: var(--warn-text); }
+.ov-agent-error { font-size: var(--text-2); color: var(--bad-text); }
+.ov-ways { display: grid; gap: 6px; margin-top: 10px; }
+.ov-way { display: grid; gap: 3px; padding: 9px 11px; border-radius: var(--radius-s); cursor: pointer; text-align: left; font: inherit;
+  background: var(--panel-2); color: var(--ink-2); border: 1px solid var(--line); }
+.ov-way:hover { border-color: var(--gray-10); }
+.ov-way[aria-pressed="true"] { background: var(--ok-soft); border-color: var(--ok-line); }
+.ov-way b { font-weight: 600; font-size: var(--text-3); color: var(--ink); }
+.ov-way-when { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: var(--text-2); line-height: 1.45; }
+.ov-way small { font-family: var(--mono); font-size: var(--text-1); letter-spacing: var(--tracking-small); color: var(--ink-3); }
+.ov-way small.held { color: var(--info-text); }
+.ov-way small.unkept { font-family: inherit; letter-spacing: 0; color: var(--warn-text); }
+.ov-ask { position: sticky; bottom: 0; display: flex; gap: 6px; margin: 2px 0 0; padding: 8px 0 12px; background: var(--panel); }
+.ov-ask-line { flex: 1 1 auto; min-width: 0; padding: 6px 10px; border-radius: var(--radius-s); font: inherit; font-size: var(--text-3);
+  background: var(--field); color: var(--ink); border: 1px solid var(--line-strong); }
+.ov-ask-line::placeholder { color: var(--ink-3); }
+.ov-ask-send { flex: none; padding: 5px 12px; }
+.ov-panel.gate { display: flex; flex-wrap: wrap; gap: 2px 16px; max-height: none; margin: 2px 0 0; padding: 7px 12px;
+  background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-text); font-size: var(--text-2); }
+.ov-panel.gate p { margin: 0; }
+.ov-panel h2 { margin: 0 0 8px; font-family: var(--serif); font-weight: var(--serif-display-weight); font-size: var(--text-6); color: var(--ink); }
+.ov-panel p { margin: 6px 0; }
+.ov-panel ul, .ov-panel ol { margin: 6px 0; padding-left: 20px; }
+.ov-panel label { display: block; margin: 10px 0 4px; color: var(--ink); font-weight: 600; }
+.ov-panel textarea { display: block; width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: var(--radius-s); resize: vertical;
+  background: var(--field); color: var(--ink); border: 1px solid var(--line-strong); font: inherit; }
+.ov-panel a { color: var(--ink); }
+.ov-panel .execution-error { color: var(--bad-text); }
+.ov-panel .execution-paused { color: var(--warn-text); }
+
+/* The flat tree's rows, written over the canvas where the sky's layout puts them (run-sky.js layout2d: the page
+   sets each row's place and width, and --row, --lead, --box and --type from the layout). The layer starts under
+   the selection's controls and ends at the bar at the foot; rows that scroll past either edge fade out. */
+.ov-tree { position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 1; overflow: hidden; opacity: 0; pointer-events: none; touch-action: none; transition: opacity .25s ease;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black 12px, black calc(100% - 30px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, black 12px, black calc(100% - 30px), transparent); }
+.ov-tree.on { opacity: 1; pointer-events: auto; }
+.ov-rows, .ov-captions { position: absolute; left: 0; top: 0; }
+/* A row is the label of its tick box: the whole of it takes the click. In the order it is read: the fold mark of a
+   group in the slot before the box (empty for a leaf, so the boxes stand in line), the box, the name, a group's
+   count, the lock. */
+.ov-row { position: absolute; left: 0; top: 0; display: flex; align-items: center; height: var(--row, 24px); box-sizing: border-box; padding: 0 6px 0 var(--lead, 16px);
+  border-radius: 6px; white-space: nowrap; font-size: var(--type, 12px); line-height: 1.3; color: var(--ink); cursor: pointer;
+  -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+.ov-row.group { padding-left: 0; }
+.ov-row:hover, .ov-row:focus-within, .ov-row:focus { background: var(--gray-a3); }
+.ov-row:focus-visible { outline: 2px solid var(--info); outline-offset: -2px; }
+.ov-row.locked { cursor: default; }
+.ov-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ov-row.group .ov-name { font-weight: 600; }
+.ov-row.top .ov-name { font-size: calc(var(--type, 12px) + .5px); }
+.ov-row.root .ov-name { font-weight: 700; font-size: calc(var(--type, 12px) + 2px); }
+.ov-row.out .ov-name { color: var(--ink-3); }
+.ov-row.miss { opacity: .32; }
+.ov-row.hit .ov-name { color: var(--ink); text-decoration: underline; text-decoration-color: var(--info); text-underline-offset: 3px; }
+.ov-box { appearance: none; -webkit-appearance: none; display: grid; place-content: center; flex: none; width: var(--box, 14px); height: var(--box, 14px); margin: 0 8px 0 0; cursor: pointer;
+  border-radius: 4px; background: var(--bg); border: 1px solid var(--gray-8); }
+.ov-row:hover .ov-box { border-color: var(--gray-11); }
+.ov-box:checked { background: var(--green-9); border-color: var(--green-9); }
+.ov-box:checked::after { content: ""; width: calc(var(--box, 14px) * .5); height: calc(var(--box, 14px) * .22); margin-top: -2px; border: solid var(--green-contrast); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
+.ov-box:indeterminate { background: var(--green-5); border-color: var(--green-8); }
+.ov-box:indeterminate::after { content: ""; width: calc(var(--box, 14px) * .5); height: 2px; margin: 0; border: 0; transform: none; background: var(--green-11); }
+.ov-box:disabled { cursor: default; }
+/* A group's count stands right after its name; it is brighter while the group is shut, when it says how much is hidden. */
+.ov-count { order: 1; flex: none; margin-left: 8px; font-family: var(--mono); font-size: calc(var(--type, 12px) - 1.5px); color: var(--ink-3); }
+.ov-row.shut .ov-count { color: var(--ink); }
+/* Kept as the original's code: the mark at a row's end (a small diamond, the color of such code everywhere on the
+   pages: the theme's blue). It shows on the row in hand and stays where it is pressed; a row that is kept so has
+   its name and its tick in that color, so the tree reads at a glance: green is rewritten, blue stays as it is. */
+.ov-keep { order: 1; flex: 0 1000 20px; min-width: 0; overflow: hidden; display: grid; place-content: center; height: 20px; margin: 0 0 0 5px; padding: 0; border: 0; border-radius: 4px;
+  background: transparent; cursor: pointer; opacity: 0; }  /* (in a row too narrow for all of it, the mark gives way first: the lock always shows) */
+.ov-keep[hidden] { display: none; }
+.ov-row:hover .ov-keep, .ov-row:focus-within .ov-keep, .ov-row:focus .ov-keep, .ov-keep[aria-pressed="true"], .ov-keep[aria-pressed="mixed"], .ov-tree.touch .ov-keep { opacity: 1; }
+.ov-keep:hover { background: var(--gray-a4); }
+.ov-keep:disabled { cursor: default; background: transparent; }
+.ov-keep-mark { display: inline-block; flex: none; width: 7px; height: 7px; box-sizing: border-box; transform: rotate(45deg); border: 1.5px solid var(--ink-3); border-radius: 1.5px; }
+.ov-keep:hover .ov-keep-mark { border-color: var(--info-text); }
+.ov-keep[aria-pressed="true"] .ov-keep-mark, .ov-key-keep .ov-keep-mark { background: var(--info); border-color: var(--info); }
+.ov-keep[aria-pressed="mixed"] .ov-keep-mark { border-color: var(--info); background: linear-gradient(135deg, var(--info) 50%, transparent 50%); }
+.ov-keep:disabled[aria-pressed="true"] .ov-keep-mark { background: var(--info-line); border-color: var(--info-line); }
+.ov-key-keep { gap: 8px; }
+.ov-key-keep .ov-keep-mark { margin: 0 1px; }
+.ov-row.kept .ov-name { color: var(--info-text); }
+.ov-row.kept .ov-box:checked { background: var(--info); border-color: var(--info); }
+.ov-row.kept .ov-box:checked::after { border-color: var(--on-info); }
+.ov-row.kept .ov-box:indeterminate { background: var(--info-soft); border-color: var(--info-line); }
+.ov-row.kept .ov-box:indeterminate::after { background: var(--info-text); }
+/* A small lock: what cannot be left out. It always shows: in a row too narrow for both, the name is what is cut. */
+.ov-lock { position: relative; order: 2; display: none; flex: none; width: 9px; height: 12px; margin-left: 7px; }
+.ov-lock::before { content: ""; position: absolute; left: 1.5px; top: 0; width: 3px; height: 5px; border: 1.5px solid var(--ink-3); border-bottom: 0; border-radius: 3px 3px 0 0; }
+.ov-lock::after { content: ""; position: absolute; left: 0; bottom: 0; width: 9px; height: 7px; border-radius: 2px; background: var(--ink-3); }
+.ov-row.locked .ov-lock, .ov-card-lock .ov-lock { display: inline-block; }
+.ov-card-lock .ov-lock { flex: none; margin-left: 0; }
+/* The fold mark: a chevron in the slot before the box, as tall as the row. Down: open. To the right: shut. */
+.ov-fold { order: -1; flex: none; display: grid; place-content: center; width: var(--lead, 16px); height: 100%; padding: 0; border: 0; border-radius: 4px; cursor: pointer; background: none; color: var(--ink-3); }
+.ov-fold::before { content: ""; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1.5px) rotate(45deg); }
+.ov-row.shut .ov-fold { color: var(--ink); }
+.ov-row.shut .ov-fold::before { transform: translateX(-1.5px) rotate(-45deg); }
+.ov-fold:hover { color: var(--ink); background: var(--gray-a4); }
+/* A run's tree laid flat (the "2D" of the sky's corner): the same rows, with nothing to tick. Where the tick box
+   stands in the selection the sky draws the capability's own point of light, in the look it has in space, and the
+   name is in that look's ink: quiet for one that waits, white once its tests are frozen, green once it is
+   rewritten, pale green once it is verified, blue for code that is kept as it is, and faint for what the selection
+   dropped. A row somebody works on right now says what is done (the run page's own word for it). */
+.ov-row.run { cursor: default; }
+.ov-row.run.group { cursor: pointer; }
+.ov-star { flex: none; width: var(--box, 14px); height: var(--box, 14px); margin: 0 8px 0 0; }
+.ov-row.run .ov-name { color: var(--ink-2); transition: color .5s ease; }
+.ov-row.run[data-state="cloud"] .ov-name, .ov-row.run[data-state="ready"] .ov-name { color: var(--ink); }
+.ov-row.run[data-state="wrote"] .ov-name { color: var(--green-9); }
+.ov-row.run[data-state="pass"] .ov-name { color: var(--green-12); }
+.ov-row.run[data-state="fail"] .ov-name { color: var(--bad-text); }
+.ov-row.run[data-state="kept"] .ov-name { color: var(--info-text); }
+.ov-row.run[data-state="out"] .ov-name { color: var(--ink-3); opacity: .62; }
+.ov-row.run[data-state="out"] .ov-count { opacity: .62; }
+.ov-tag { order: 1; flex: 0 100 auto; min-width: 11px; margin-left: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: calc(var(--type, 12px) - 2px);
+  letter-spacing: var(--tracking-small); color: var(--ink-2); }
+.ov-tag[hidden] { display: none; }
+.ov-tag::before { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 6px 1px 0; border-radius: 50%; background: currentColor; animation: ov-step 1.6s ease-in-out infinite; }
+/* The caption of a group that runs on at the head of the next column: its name, nothing to tick. */
+.ov-caption { position: absolute; left: 0; top: 0; height: var(--row, 24px); margin: 0; padding-left: var(--lead, 16px); box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: calc(var(--type, 12px) - 1px); font-style: italic; line-height: var(--row, 24px); color: var(--ink-3); }
+.ov-caption::before { content: "↳ "; font-style: normal; }
+/* The project's name over a plan of several roots: where the root's row would be, beside its point of light. */
+.ov-caption.project { padding-left: calc(var(--lead, 16px) + var(--box, 14px) + 8px); font-size: calc(var(--type, 12px) + 2px); font-style: normal; font-weight: 700; color: var(--ink); }
+.ov-caption.project::before { content: none; }
+/* The tree goes on under the bar at the foot: how many rows more, and a click brings them up. */
+.ov-more { position: absolute; left: 50%; bottom: 2px; z-index: 4; transform: translateX(-50%); padding: 2px 11px; border-radius: var(--radius-pill); cursor: pointer;
+  font-family: var(--mono); font-size: var(--text-1); letter-spacing: var(--tracking-small); white-space: nowrap;
+  background: var(--panel-2); color: var(--ink-2); border: 1px solid var(--line-strong); }
+.ov-more::before { content: "↓ "; }
+.columned .ov-more { left: calc(50% - 164px); }      /* the middle of the tree, which leaves the column at its side free */
+.ov-more:hover { color: var(--ink); border-color: var(--gray-10); }
+.ov-more[hidden] { display: none; }
+
+/* ----- the hover card ----- */
+.ov-card { position: absolute; z-index: 6; width: 300px; max-width: calc(100% - 16px); padding: 13px 15px 14px; box-sizing: border-box; pointer-events: none;
+  border-radius: var(--radius); background: color-mix(in srgb, var(--panel) 92%, transparent); border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.ov-card-title { display: block; font-family: var(--serif); font-weight: 500; font-size: var(--text-6); line-height: 1.25; letter-spacing: var(--tracking-tight); color: var(--ink); overflow-wrap: anywhere; }
+.ov-card-text { margin: 5px 0 0; font-size: var(--text-3); line-height: 1.45; color: var(--ink-2); }
+.ov-card-state { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; font-family: var(--mono); font-size: var(--text-2); color: var(--ink); }
+.ov-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--gray-9); }
+/* The dots are the sky's looks in small, here and in the counts at the foot: a selected capability dim, one whose
+   tests are ready bright white, a written one green, a passing one bright green with its glow, a failing one red,
+   one that cannot be verified with a yellow ring; before a scope is chosen a capability is white and the public
+   classes and callables round it are the small points. */
+.t-dim .ov-dot { background: var(--gray-8); }
+.t-cloud .ov-dot { background: var(--gray-12); }
+.t-small .ov-dot { width: 4px; height: 4px; margin: 0 2px; background: var(--gray-11); }
+.t-ready .ov-dot { background: var(--gray-12); box-shadow: 0 0 7px var(--gray-a10); }
+.t-wrote .ov-dot { background: var(--green-7); }
+.t-picked .ov-dot { background: var(--green-8); }
+.t-pass .ov-dot { background: var(--green-10); box-shadow: 0 0 8px var(--green-9); }
+.t-fail .ov-dot { background: var(--bad); }
+.t-kept .ov-dot { background: var(--info-text); box-shadow: 0 0 7px var(--info-line); }
+.t-gap .ov-dot { background: var(--green-8); box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px var(--warn); }
+.t-out .ov-dot { background: transparent; box-shadow: inset 0 0 0 1px var(--gray-8); }
+.ov-card-rows { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 14px; margin: 10px 0 0; font-size: var(--text-2); }
+.ov-card-rows dt { font-family: var(--mono); color: var(--ink-3); }
+.ov-card-rows dd { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.ov-card-now { margin: 10px 0 0; font-size: var(--text-2); color: var(--info-text); }
+.ov-card-now span { margin-right: 8px; font-family: var(--mono); color: var(--ink-3); }
+.ov-card-lock { display: flex; align-items: baseline; gap: 8px; margin: 10px 0 0; font-size: var(--text-2); color: var(--ink-2); }
+/* On a phone the card is a sheet across the stage, at its foot or at its head; on a stage between a phone's and a
+   wide one's it is as wide as a card, at the right. */
+.ov-card.sheet { right: 8px; width: auto; max-width: none; padding: 11px 14px 12px; }
+.ov-card.sheet .ov-card-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+@media (min-width: 641px) { .ov-card.sheet { left: auto !important; width: 340px; } }
+/* Beside the flat tree the card has a column of its own: it stands there for every row, and with nothing in hand
+   it says what the column is for. */
+.ov-card.docked { overflow: hidden; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--panel); border-color: var(--line); }
+.ov-card.idle { background: transparent; border-style: dashed; }
+.ov-card-hint { margin: 0; font-size: var(--text-2); line-height: 1.5; color: var(--ink-3); }
+
+/* ----- the list of capabilities ----- */
+.ov-list { position: absolute; inset: 0; z-index: 5; overflow: auto; padding: 16px 28px 28px; }
+.sided .ov-list { right: 328px; }                 /* beside what follows a Submit, not under it */
+.ov-table { width: 100%; max-width: 1040px; margin: 0 auto; border-collapse: collapse; font-size: var(--text-3); }
+.ov-table th, .ov-table td { padding: 6px 12px; text-align: left; vertical-align: top; font-weight: 400; border-bottom: 1px solid var(--line-2); color: var(--ink-2); }
+.ov-table thead th { font-family: var(--mono); font-size: var(--text-1); letter-spacing: var(--tracking-wide); text-transform: uppercase; color: var(--ink-3); border-bottom-color: var(--line); }
+/* A capability's name is indented by how deep it stands in the tree (--depth: the page sets it on the row). */
+.ov-table tbody th { padding-left: calc(14px + 16px * var(--depth, 0)); color: var(--ink); overflow-wrap: anywhere; }
+.ov-list-state, .ov-list-tests { white-space: nowrap; }
+.ov-table tr.group th { font-weight: 600; }
+.ov-table td .ov-dot { margin-right: 8px; }
+
+/* ----- the progress at the bottom: the stage and the percentage, between them the counts (each with the dot of
+   its state: the sky's legend), the bar, and under the bar each stage's name below its own part of it ----- */
+.ov-foot { grid-column: 1; grid-row: foot; position: relative; z-index: 2; padding: 22px 28px 10px;
+  background: linear-gradient(to top, color-mix(in srgb, var(--bg) 90%, transparent) 55%, transparent); }
+.ov-foot-row { display: flex; align-items: baseline; gap: 4px 24px; }
+.ov-stage-line { flex: none; font-family: var(--mono); font-size: var(--text-4); font-weight: 500; letter-spacing: var(--tracking-small); color: var(--ink); }
+.ov-percent { flex: none; font-family: var(--serif); font-weight: var(--serif-display-weight); font-size: var(--text-9); line-height: 1;
+  letter-spacing: var(--tracking-display); font-variant-numeric: tabular-nums; color: var(--ink); }
+.ov-counts { display: flex; flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; gap: 2px 20px; min-width: 0; min-height: 1.5em; margin: 0; font-family: var(--mono); font-size: var(--text-3);
+  letter-spacing: var(--tracking-small); color: var(--ink-2); }
+.ov-counts span { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+/* A count that can be pointed at lights the capabilities it counts in the sky; clicked, it keeps them lit. */
+.ov-counts span[data-key] { margin: -3px -8px; padding: 3px 8px; border-radius: var(--radius-pill); cursor: pointer; transition: background .15s, color .15s; }
+.ov-counts span[data-key]:hover, .ov-counts span[data-key].on { color: var(--ink); background: var(--gray-a4); }
+.ov-counts span[data-key][aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--gray-8); }
+.ov-counts span[data-key]:focus-visible { outline: 2px solid var(--info-line); outline-offset: 1px; }
+.ov-counts .t-gap .ov-dot { box-shadow: 0 0 0 2px var(--bg), 0 0 0 3px var(--warn); }
+.ov-counts .c-bad { color: var(--bad-text); }
+.ov-counts .c-warn { color: var(--warn-text); }
+.ov-bar { position: relative; height: 5px; margin: 10px 0 8px; border-radius: 3px; background: var(--gray-a4); }
+/* The part of the bar that is the stage the run is in: a lighter track under the fill. */
+.ov-bar::before { content: ""; position: absolute; top: 0; bottom: 0; left: var(--now-left, 0%); width: var(--now-width, 0%); background: var(--gray-a6); }
+.ov-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 3px; background: var(--info); transition: width .6s ease; }
+.ov-bar.tone-ok .ov-fill { background: var(--ok); }
+.ov-bar.tone-warn .ov-fill { background: var(--warn); }
+.ov-bar.tone-bad .ov-fill { background: var(--bad); }
+.ov-tick { position: absolute; top: -3px; bottom: -3px; width: 1px; background: var(--gray-8); }
+.ov-stages { display: flex; }
+.ov-stage-name { display: flex; flex: none; justify-content: center; box-sizing: border-box; white-space: nowrap; font-family: var(--mono); font-size: var(--text-2);
+  letter-spacing: var(--tracking-small); color: var(--gray-9); }
+.ov-stage-name.done { color: var(--ink-3); }
+.ov-stage-name.now { color: var(--ink); font-weight: 600; }
+
+/* ----- a narrow window: the names of the stages give way (the line above the bar says the stage) ----- */
+@media (max-width: 1100px) {
+  .ov-key { display: none; }
+  .ov-find { width: 130px; }
+  .ov-find:focus { width: 170px; }
+}
+@media (max-width: 900px) {
+  .ov-stages { display: none; }
+  .ov-meter-bar { width: 84px; }
+  .ov-foot { padding-bottom: 14px; }
+}
+/* ----- a phone: the head is two rows that keep their places (the mark, the project and the state; the two ways
+   out), the counts stand under the stage and the percentage, the tree is one column of rows a finger can hit ----- */
+@media (max-width: 640px) {
+  .ov-top { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "mark title state" "ways ways ways"; align-items: center;
+    height: auto; padding: 10px 16px 8px; gap: 7px 10px; }
+  .ov-top .nz-mark { grid-area: mark; width: 1.3em; overflow: hidden; }   /* the symbol alone: the word is cut off, not shrunk */
+  .ov-title { grid-area: title; font-size: var(--text-6); }
+  #state { grid-area: state; }
+  .ov-grow { display: none; }
+  .ov-actions { grid-area: ways; justify-content: flex-end; }
+  .ov-time { grid-area: ways; justify-self: start; align-self: center; }
+  .ov-time i { display: none; }                  /* the time alone: the two ways out stand beside it */
+  .ov-finder { display: none; }                  /* no room for a box: the list of capabilities is the way to find one */
+  .ov-tools { left: 12px; }
+  .ov-meter { order: 4; }
+  .ov-meter-bar { width: 96px; }
+  .ov-actions .button { padding: 5px 12px; }
+  .ov-select { padding: 8px 12px 8px; }
+  .ov-select-bar { gap: 6px 8px; }
+  .ov-chip { padding: 5px 10px; }
+  .ov-kept { order: 5; flex-basis: 100%; }
+  .ov-kept span:nth-child(2):not(:last-child) { display: none; }      /* the tokens are in the tooltip: the count and the preset keep one line */
+  .ov-said { display: none; }
+  .ov-panel { max-height: 32vh; padding: 10px 12px; }
+  /* The list is stacked rows: the name on a line of its own, under it the state and, at the right, the tests;
+     who works on it now has a third line where there is somebody. A cell with nothing to say is left out. */
+  .ov-list { padding: 6px 12px 20px; }
+  .ov-table, .ov-table tbody { display: block; }
+  .ov-table thead { display: none; }
+  .ov-table tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 8px 2px 9px calc(2px + 10px * var(--depth, 0)); border-bottom: 1px solid var(--line-2); }
+  .ov-table tbody th, .ov-table tbody td { display: block; padding: 0; border: 0; }
+  .ov-table tbody th { grid-column: 1 / -1; font-size: var(--text-4); }
+  .ov-list-state { grid-column: 1; min-width: 0; font-size: var(--text-2); white-space: normal; overflow-wrap: anywhere; }
+  .ov-list-tests { grid-column: 2; font-family: var(--mono); font-size: var(--text-2); text-align: right; color: var(--ink-3); }
+  .ov-list-now { grid-column: 1 / -1; font-size: var(--text-2); color: var(--info-text); }
+  .ov-list-tests.none, .ov-list-now.none { display: none; }
+  .ov-notice { left: 12px; right: 12px; transform: none; flex-direction: column; align-items: flex-start; gap: 9px; width: auto; max-width: none; }
+  .ov-line { font-size: var(--text-3); }
+  .ov-steps { gap: 7px; }
+  .ov-steps li { width: 20px; }
+  .ov-facts { gap: 6px 22px; }
+  .ov-fact b { font-size: var(--text-4); }
+  .ov-line.s-mapping { font-size: var(--text-6); }
+  .ov-line.s-done { font-size: var(--text-3); }
+  .ov-link { display: inline-block; }
+  .ov-foot { padding: 16px 16px 12px; }
+  .ov-foot-row { flex-wrap: wrap; }
+  .ov-stage-line { flex: 1 1 auto; }
+  .ov-counts { order: 3; flex-basis: 100%; justify-content: flex-start; gap: 3px 14px; }
+  .ov-percent { font-size: var(--text-8); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ov-fill, .ov-tree { transition: none; }
+  .spin, .ov-tag::before { animation: none; }
+}

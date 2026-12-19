@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>__NANOLIZE_TITLE__ · nanolize Capability Planner</title>
+  <style>__NANOLIZE_STYLE__</style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand nz-mark" href="#main" aria-label="nanolize capability planner"><i class="nz-sym" aria-hidden="true"></i><i class="nz-word">nanolize</i><span class="brand-divider"></span><span class="brand-section">Capability planner</span></a>
+    <span class="local-badge"><span class="status-dot"></span>LOCAL · OFFLINE</span>
+  </header>
+  <main id="main" class="workspace">
+    <div class="page-heading">
+      <div><p class="eyebrow">LESS CODE. A CLEARER CORE.</p><h1 id="project-name">Capability plan</h1><p id="project-goal" class="subtitle"></p></div>
+      <div class="heading-actions"><button type="button" id="export-button" class="button button-primary"><span aria-hidden="true">↗</span> Export selection</button><button type="button" id="submit-button" class="button button-primary" hidden>Submit &amp; start</button></div>
+    </div>
+    <section class="workflow-choice" aria-labelledby="workflow-heading">
+      <div><h2 id="workflow-heading">Select capabilities and rewrite</h2><p id="workflow-description" aria-live="polite">Choose the functional scope. The agent automatically simplifies the implementation and verifies retained behavior.</p></div>
+      <span class="workflow-badge">GRAPH → NEW IMPLEMENTATION</span>
+    </section>
+    <section class="scope-presets" aria-label="Functional scope presets">
+      <div><strong>Start with a scope</strong><p>Choose a preset, then adjust individual capabilities. Foundations always stay selected.</p></div>
+      <div class="scope-preset-actions" role="group" aria-label="Choose initial capabilities">
+        <button type="button" id="scope-core" class="button" aria-pressed="false">Core features</button>
+        <button type="button" id="scope-all" class="button" aria-pressed="false">All features</button>
+        <span id="scope-selection-label" class="pill" aria-live="polite">Custom selection</span>
+      </div>
+    </section>
+    <div class="overview" aria-label="Selection summary">
+      <section class="stat"><span class="stat-label" id="source-stat-label">Code simplification</span><div class="stat-value"><span id="retained-value">—</span><span class="stat-unit">%</span><span id="target-badge" class="pill">Functionality first</span></div><p id="line-summary"></p><p id="estimate-summary" class="size-comparison"></p></section>
+      <section class="stat"><span class="stat-label">Capabilities selected</span><div class="stat-value"><span id="kept-value">—</span><span id="total-value" class="stat-denominator"></span></div><p id="removed-summary"></p></section>
+      <section class="stat"><span class="stat-label" id="check-stat-label">Retained check groups</span><div class="stat-value"><span id="check-value">—</span><span id="check-state" class="pill">Not run</span></div><p id="check-summary">Selection and verification are separate.</p></section>
+    </div>
+    <div id="plan-notice" class="notice" role="status" hidden></div>
+    <section id="kept-original" class="kept-original" aria-label="Kept as the original's, and not in this edition" hidden></section>
+    <section id="scope-references" class="scope-references" hidden></section>
+    <section id="execution-panel" class="execution-panel" aria-label="Execution progress" aria-live="polite" hidden></section>
+    <div class="editor-grid">
+      <section class="panel tree-panel" aria-labelledby="tree-heading">
+        <div class="panel-heading"><div><h2 id="tree-heading">Your capability tree</h2><p id="map-description">Start with broad groups, then explore only the details you need.</p></div><button type="button" id="reset-button" class="text-button">Reset choices</button></div>
+        <div id="understanding-controls" class="understanding-controls" hidden><div class="tabs" role="group" aria-label="Capability visualization"><button type="button" class="tab active" data-view-mode="tree" aria-pressed="true">Functional tree</button><button type="button" class="tab" data-view-mode="graph" aria-pressed="false">Relationship graph</button></div><span>Same capabilities. Different views.</span></div>
+        <div id="relationship-controls" class="relationship-controls" hidden><label for="relationship-filter">Show relationships</label><select id="relationship-filter"><option value="selected">Selected capability</option><option value="required">Required dependencies</option><option value="all">All relationships</option></select><span>Containment stays visible. This changes the view only.</span></div>
+        <div class="tree-toolbar"><div class="tabs" role="group" aria-label="Filter capabilities"><button class="tab active" type="button" data-filter="all" aria-pressed="true">All <span id="all-count"></span></button><button class="tab" type="button" data-filter="kept" aria-pressed="false">Selected <span id="kept-count"></span></button><button class="tab" type="button" data-filter="removed" aria-pressed="false">Dropped <span id="removed-count"></span></button></div><label class="search"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="m12 12 5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><span class="sr-only">Find a capability</span><input type="search" id="tree-search" placeholder="Find module or function…" autocomplete="off"></label></div>
+        <div class="scope-navigation">
+          <div class="scope-navigation-top"><button type="button" id="scope-back" class="map-button" aria-label="Back one level">← Back</button><nav id="scope-breadcrumbs" aria-label="Capability path"></nav><button type="button" id="scope-overview" class="map-button">Overview</button></div>
+          <p id="scope-description">Click a node to expand or collapse its branch. Use checkboxes to choose your scope.</p>
+        </div>
+        <details id="advanced-display" class="advanced-display"><summary>Advanced display</summary>
+          <div id="understanding-summary" class="understanding-summary" hidden></div>
+          <div class="function-controls"><label>Jump to module<select id="function-focus"><option value="">Overview</option></select></label><label>Function details<select id="function-depth"><option value="modules">Hidden</option><option value="detailed">Show all steps</option></select></label><button type="button" id="clear-function-focus" class="text-button">Return to overview</button><span>Steps follow their module; no independent selection or source cost.</span></div>
+          <div class="advanced-actions"><button type="button" id="expand-all" class="map-button">Expand all details</button><button type="button" id="collapse-all" class="map-button">Back to overview</button><span>Full detail can be large. These controls never change your choices.</span></div>
+        </details>
+        <div class="tree-legend"><span><i class="legend-dot kept-dot"></i>To rewrite</span><span><i class="legend-dot removed-dot"></i>Dropped</span><span><i class="legend-dot original-dot"></i>Kept</span><span><i class="mini-lock" aria-hidden="true"></i> Foundation / necessary dependency</span><span><i class="mini-pin" aria-hidden="true"></i> Pinned</span></div>
+        <div class="map-controls">
+          <div class="map-context"><div class="map-context-heading"><span id="semantic-depth" class="depth-chip" aria-label="Current exploration level">Overview</span><span id="zoom-intent" class="zoom-intent" aria-live="polite"></span></div><span id="tree-map-summary" aria-live="polite"></span></div>
+          <div class="map-actions" role="group" aria-label="Explore the graph"><span class="scale-label">Zoom</span><button type="button" id="zoom-out" class="map-button zoom-button" aria-label="Zoom out" title="Zoom out (−)">−</button><output id="zoom-level" aria-label="Tree zoom">100%</output><button type="button" id="zoom-in" class="map-button zoom-button" aria-label="Zoom in" title="Zoom in (+)">+</button><span class="control-divider" aria-hidden="true"></span><button type="button" id="fit-tree" class="map-button" title="Fit the visible tree (0)">Fit</button><button type="button" id="toggle-canvas-fullscreen" class="map-button canvas-expand" aria-label="Expand graph" aria-pressed="false" title="Expand graph"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>
+        </div>
+        <div id="scope-pagination" class="scope-pagination" hidden><span>More groups at this level</span><div><button type="button" id="scope-prev" class="map-button" aria-label="Previous groups">← Previous</button><output id="scope-page" aria-live="polite"></output><button type="button" id="scope-next" class="map-button" aria-label="Next groups">Next →</button></div></div>
+        <div class="graph-canvas"><div id="capability-tree" class="tree-viewport" tabindex="0" role="region" aria-label="Interactive capability tree" aria-describedby="tree-navigation-help"></div><div id="zoom-hint" class="canvas-gesture-hint" aria-hidden="true">Click to expand · Scroll to zoom · Drag to move</div></div>
+        <div class="map-caption"><span id="tree-navigation-help">Click to expand branches · Drag to pan · + / − to zoom · 0 to fit</span><span id="relationship-legend"><i class="caption-line"></i>Hierarchy <i class="caption-line dependency-line"></i>Selected dependency</span></div>
+        <section id="automatic-sizing" class="automatic-sizing" aria-label="Automatic code simplification"><strong>Automatic simplification · functionality first</strong><p>Choose the capabilities you need. The agent simplifies their implementation and may add code to repair verified failures.</p></section>
+      </section>
+      <aside class="side-column">
+        <section class="panel detail-panel" aria-labelledby="detail-heading"><div class="section-kicker">INSPECT A CAPABILITY</div><h2 id="detail-heading">Choose a node</h2><p id="detail-description" class="detail-description"></p><div id="detail-badges" class="badge-row"></div><div id="detail-actions" class="detail-actions"></div><div id="detail-content"></div></section>
+        <section class="panel checks-panel" aria-labelledby="checks-heading"><div class="panel-heading compact"><div><h2 id="checks-heading">Test scope</h2><p>Check groups, not individual test cases.</p></div><svg class="scope-symbol" width="24" height="27" viewBox="0 0 24 27" fill="none" aria-hidden="true"><path d="M12 2 21 6v7c0 6-9 11-9 11S3 19 3 13V6l9-4Z" stroke="currentColor" stroke-width="1.5"/><path d="m8 13 3 3 5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div id="check-totals" class="check-totals"></div><div id="check-list" class="check-list"></div><div id="verification-note" class="verification-note"></div></section>
+        <section class="trust-note"><span aria-hidden="true">↳</span><p>The host agent authored this capability map. nanolize computes the scope; this preview does not edit source files or run checks.</p></section>
+      </aside>
+    </div>
+    <section id="limitations-panel" class="limitations" hidden><h2>Planning notes</h2><ul id="limitations-list"></ul></section>
+    <footer><span>nanolize · Make the core visible.</span><span id="snapshot-label"></span></footer>
+  </main>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <noscript><div class="no-script">Enable JavaScript to explore this local capability plan. No network connection is required.</div></noscript>
+  <script id="nanolize-data" type="application/json">__NANOLIZE_DATA__</script>
+  <script>__NANOLIZE_PLANNER__</script>
+  <script>__NANOLIZE_TREE__</script>
+  <script>__NANOLIZE_APP__</script>
+</body>
+</html>

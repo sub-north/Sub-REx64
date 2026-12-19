@@ -1,0 +1,33 @@
+/*
+ * Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Shared presentation for interactive scope reviews and frozen result reports: the measures both pages share,
+   after viewer.css and report.css. Their colors and type are the theme's (theme.css). */
+.workspace { max-width: 1680px; padding: 34px 4% 24px; }
+.topbar { padding-inline: 4%; }
+.page-heading { margin-bottom: 24px; }
+.overview { margin-bottom: 24px; }
+.panel-heading { padding: 22px 23px 16px; }
+.tree-toolbar { padding-bottom: 14px; }
+.graph-canvas .tree-viewport { height: clamp(520px, 66vh, 760px); }
+.node-row { border-radius: 11px; }
+.scope-navigation { border-bottom: 0; padding-bottom: 0; }
+#scope-back { display: none; }
+#zoom-intent:empty { display: none; }
+@media (max-width: 800px) {
+  .workspace { padding: 24px 20px; }
+  .topbar { padding-inline: 20px; }
+  .heading-actions { justify-content: flex-start; margin-top: 14px; }
+  .scope-preset-actions { max-width: 100%; }
+  .stat-value { flex-wrap: wrap; }
+}
+@media (max-width: 520px) {
+  .workspace { padding-inline: 14px; }
+  .topbar { padding-inline: 14px; }
+  .graph-canvas .tree-viewport { height: 480px; }
+  .panel-heading { padding: 18px 16px 14px; }
+  .map-actions { margin-left: 0; }
+  .heading-actions .button { flex: 1 1 auto; }
+}

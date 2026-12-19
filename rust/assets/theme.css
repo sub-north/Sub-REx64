@@ -1,0 +1,90 @@
+/*
+ * Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The pages' theme: one set of colors and type for the run page, the selection page, the report and the
+   trajectory. Each page loads theme-assets.css (the fonts and the sky's tiles, generated) and this file before
+   its own stylesheet, and names colors by their job (--bg, --panel, --line, --ink, --ok, ...), never by value.
+
+   Colors. Five scales of twelve steps, the ones of the project's homepage and design page: a gray that is
+   almost neutral, NVIDIA green, and red, yellow and blue for states. 1-2 grounds, 3-5 component grounds,
+   6-8 borders, 9-10 solid fills, 11-12 text. Gray and green carry a page; red, yellow and blue appear only
+   where they say a state: red failed or blocked, yellow partial or a warning, blue running or selected.
+   The pages are dark, like the homepage.
+
+   Type. Source Serif 4 for a page's title and its big numbers, DM Sans for text and interface, Geist Mono for
+   readouts, labels and code; Chinese falls to the reader's system face. */
+:root {
+  color-scheme: dark;
+  --gray-1: #050607; --gray-2: #0C0E10; --gray-3: #16181B; --gray-4: #1F2224; --gray-5: #272A2D; --gray-6: #323538; --gray-7: #414448; --gray-8: #5B5F62; --gray-9: #6B6E72; --gray-10: #787C7F; --gray-11: #B1B4B8; --gray-12: #ECEEF0;
+  --gray-a1: rgba(0, 0, 0, 0); --gray-a2: rgba(194, 222, 250, 0.037); --gray-a3: rgba(215, 228, 254, 0.081); --gray-a4: rgba(227, 245, 255, 0.117); --gray-a5: rgba(226, 240, 254, 0.154); --gray-a6: rgba(232, 243, 254, 0.198); --gray-a7: rgba(233, 242, 254, 0.263); --gray-a8: rgba(239, 249, 255, 0.367); --gray-a9: rgba(241, 247, 255, 0.432); --gray-a10: rgba(243, 250, 255, 0.484); --gray-a11: rgba(246, 250, 255, 0.714); --gray-a12: rgba(251, 253, 255, 0.94);   /* the same grays as tints, for lines and fills over a picture */
+  --green-1: #040702; --green-2: #090D06; --green-3: #131E09; --green-4: #1C2F03; --green-5: #273E08; --green-6: #334F0D; --green-7: #3F6114; --green-8: #4C7614; --green-9: #76B900; --green-10: #81C521; --green-11: #8BCE37; --green-12: #CAF0A7;
+  --green-contrast: #1B2611;   /* text on --green-9 */
+  --red-1: #0A0404; --red-2: #120707; --red-3: #2F0409; --red-4: #46000C; --red-5: #590515; --red-6: #6D1722; --red-7: #8A2A33; --red-8: #B73C47; --red-9: #E6364E; --red-10: #F5465A; --red-11: #FF9597; --red-12: #FFD3D2;
+  --red-contrast: #FFFFFF;   /* text on --red-9 */
+  --yellow-1: #070602; --yellow-2: #0F0C04; --yellow-3: #1F1800; --yellow-4: #2B2200; --yellow-5: #392E00; --yellow-6: #4A3D00; --yellow-7: #605110; --yellow-8: #7D6A1D; --yellow-9: #FDD506; --yellow-10: #FFE16A; --yellow-11: #F5CF1B; --yellow-12: #F8EAB3;
+  --yellow-contrast: #282109;   /* text on --yellow-9 */
+  --blue-1: #02060F; --blue-2: #030B17; --blue-3: #021A38; --blue-4: #002751; --blue-5: #013569; --blue-6: #0E447E; --blue-7: #1E5797; --blue-8: #296DB9; --blue-9: #248FFF; --blue-10: #499DFF; --blue-11: #7AB6FF; --blue-12: #CCE3FF;
+  --blue-contrast: #142234;   /* text on --blue-9 */
+  /* ----- what the pages ask for, by job. The same names as on the project's homepage. ----- */
+  --bg: var(--gray-1); --panel: var(--gray-2);
+  --card: linear-gradient(180deg, var(--gray-2), color-mix(in oklab, var(--gray-2), var(--gray-1)));
+  --line-2: var(--gray-a3); --line: var(--gray-a4); --line-strong: var(--gray-a6);
+  --ink: var(--gray-12); --ink-2: var(--gray-11); --ink-3: #7F8386; --mute: var(--gray-8);
+  --green: var(--green-9);
+  --hi: 255,255,255; --g: 118,185,0;   /* triples, for rgba(var(--g), .08) */
+  /* ----- states in the product: a soft ground, a border, colored text, a solid fill and the text on it ----- */
+  --ok-soft: var(--green-3); --ok-line: var(--green-7); --ok-text: var(--green-11); --ok: var(--green-9); --on-ok: var(--green-contrast);
+  --bad-soft: var(--red-3); --bad-line: var(--red-7); --bad-text: var(--red-11); --bad: var(--red-9); --on-bad: var(--red-contrast);
+  --warn-soft: var(--yellow-3); --warn-line: var(--yellow-7); --warn-text: var(--yellow-11); --warn: var(--yellow-9); --on-warn: var(--yellow-contrast);
+  --info-soft: var(--blue-3); --info-line: var(--blue-7); --info-text: var(--blue-11); --info: var(--blue-9); --on-info: var(--blue-contrast);
+  --pick-soft: var(--blue-3); --pick-line: var(--blue-7); --pick-text: var(--blue-11); --pick: var(--blue-9); --on-pick: var(--blue-contrast);
+
+  /* ----- surfaces of the product: a panel is the ground of a card, raised one step where cards nest ----- */
+  --panel-2: var(--gray-3); --panel-3: var(--gray-4); --field: var(--gray-2);
+  --radius: 14px; --radius-s: 9px; --radius-pill: 999px;
+  --shadow: 0 1px 0 rgba(var(--hi), .03) inset, 0 18px 40px -24px rgba(0, 0, 0, .7);
+
+  /* ----- type ----- */
+  --serif: "Source Serif 4", "Iowan Old Style", "Palatino Linotype", Georgia, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", serif;
+  --sans: "DM Sans", system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+  --text-1: .6875rem; --text-2: .75rem; --text-3: .8125rem; --text-4: .875rem; --text-5: .9375rem;
+  --text-6: 1.0625rem; --text-7: 1.1875rem; --text-8: 1.3125rem; --text-9: 1.5rem;
+  --tracking-display: -.02em; --tracking-tight: -.015em; --tracking-small: .01em; --tracking-wide: .06em;
+  --serif-display-opsz: 24; --serif-display-weight: 430;
+}
+
+/* ----- the ground: the page's color, and over it the night sky of the homepage turned far down ----- */
+body {
+  margin: 0; background-color: var(--bg); color: var(--ink);
+  font-family: var(--sans); font-size: var(--text-5); line-height: 1.5; font-synthesis: none;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility;
+}
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background-image: var(--sky-c), var(--sky-b), var(--sky-a),
+    radial-gradient(1100px 460px at 50% -180px, rgba(150, 176, 216, .10), transparent 72%);
+  background-size: var(--sky-c-size) var(--sky-c-size), var(--sky-b-size) var(--sky-b-size), var(--sky-a-size) var(--sky-a-size), 100% 100%;
+  background-position: 60px 40px, -140px 90px, 0 0, 0 0;
+  background-repeat: repeat, repeat, repeat, no-repeat;
+}
+@media print { body::before { display: none; } }
+::selection { background: rgba(var(--g), .32); color: var(--gray-12); }
+:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+* { scrollbar-color: var(--gray-6) transparent; scrollbar-width: thin; }
+
+/* ----- the mark: a thin green n, a few stars joined by a line, in the stardust of the fat letter that is
+   condensing into it; then the name. .nz-mark is the lockup, .nz-sym the symbol alone (its picture is
+   --mark, in theme-assets.css). ----- */
+.nz-mark { display: inline-flex; align-items: center; gap: .42em; color: var(--ink); font-family: var(--sans); font-weight: 700;
+  font-size: 18px; line-height: 1; letter-spacing: -.025em; white-space: nowrap; text-decoration: none; }
+.nz-sym { display: block; flex: none; width: 1.3em; height: 1.3em; background: var(--mark) center / contain no-repeat; }
+/* The project's name: "nanolize", in lowercase. Wherever a page writes it as a word in a text it is in the sans's
+   italic, the face the pages' text is set in (wordmark.js puts each one of a page's text into .nz-word). The italic
+   is a face of its own (theme-assets.css): nothing here is slanted by the browser. In the lockup the name is the
+   mark's word, not a word in a text: it stands upright there, at the lockup's weight and size, as on the project
+   page. */
+.nz-word { font-family: var(--sans); font-style: italic; text-transform: lowercase; }
+.nz-mark .nz-word { font-style: normal; }

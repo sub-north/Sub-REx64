@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n>nanolize run</title>
+<link rel="icon" id="favicon" href="data:,">
+<link rel="stylesheet" href="/theme-assets.css">
+<link rel="stylesheet" href="/theme.css">
+<link rel="stylesheet" href="/run-dashboard.css">
+<link rel="stylesheet" href="/run-flow.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="masthead">
+    <span class="nz-mark"><i class="nz-sym" aria-hidden="true"></i><i class="nz-word">nanolize</i></span>
+    <span class="masthead-tag" data-i18n>Detailed progress</span>
+    <a class="button masthead-back" href="/" title="Back to the overview of this run" data-i18n-attr="title" data-i18n>Overview</a>
+  </div>
+  <header class="top">
+    <h1 id="title" data-i18n>nanolize run</h1>
+    <div class="jobmeta" id="jobmeta" aria-live="polite"></div>
+    <button type="button" class="text-button notify" id="notify" hidden></button>
+  </header>
+  <p class="notice" id="notice" hidden></p>
+
+  <section class="focus-bar" id="now" aria-live="polite" aria-label="Where the run is now" data-i18n-attr="aria-label"></section>
+
+  <section class="flowmap" aria-label="Run flow" data-i18n-attr="aria-label">
+    <div class="flow-head">
+      <h2 class="sub" data-i18n>Flow</h2>
+      <p class="flow-note" data-i18n>Each row is one lap: the run starts a new one whenever it goes back to an earlier stage.</p>
+    </div>
+    <div class="flow-scroll"><div class="fgrid" id="flow"></div></div>
+    <details class="legend-fold">
+    <summary data-i18n>Legend</summary>
+    <div class="legend">
+      <div class="legend-group">
+        <b data-i18n>Stages</b>
+        <span data-i18n><i class="role-key role-verifier"></i>Understanding / verifier</span>
+        <span data-i18n><i class="role-key role-implementer"></i>Implementer</span>
+      </div>
+      <div class="legend-group" id="legend-steps" hidden>
+        <b data-i18n>Steps</b>
+        <span id="legend-good" hidden data-i18n><i class="fdot s-done t-good"></i>Done</span>
+        <span id="legend-bad" hidden data-i18n><i class="fdot s-failed"></i>Failed or regressed</span>
+        <span id="legend-warn" hidden data-i18n><i class="fdot s-blocked"></i>Not run, with gaps, blocked or waiting</span>
+        <span id="legend-running" hidden data-i18n><i class="fdot s-active"></i>Running</span>
+        <span id="legend-neutral" hidden data-i18n><i class="fdot s-done t-neutral"></i>Done, no verdict</span>
+        <span id="legend-skipped" hidden data-i18n><i class="fdot s-skipped"></i>Skipped</span>
+        <span id="legend-untriggered" hidden data-i18n><i class="fdot s-skipped s-untriggered"></i>Not triggered: its condition was not met</span>
+        <span id="legend-planned" hidden data-i18n><i class="fdot s-queued"></i>Planned, not run yet</span>
+        <span id="legend-rounds" hidden data-i18n><i class="ftag-key"></i>Rn: the calls the controller chose in round n</span>
+        <span id="legend-follow" hidden data-i18n><i class="ftag-key follow"></i>Rn · mainline: the mainline's steps that round n delegated</span>
+        <span id="legend-together" hidden data-i18n><i class="together-key"></i>One under the other: at the same time (a parallel group's authors, a pair's draft job)</span>
+      </div>
+    </div>
+    </details>
+  </section>
+
+  <section class="side">
+    <div class="agents" id="agents"></div>
+    <div class="budget" id="progress"></div>
+  </section>
+
+  <section class="detail" id="detail" aria-live="polite">
+    <div id="detail-main"></div>
+    <div id="detail-graph" class="fgraph" hidden></div>
+    <div id="detail-embed" class="embed" hidden>
+      <p class="embed-note" data-i18n>Selection page · this run's owner-configured review. Choose capabilities, then press <b>Submit &amp; start</b>.</p>
+      <iframe id="select-frame" title="Capability selection" loading="eager" data-i18n-attr="title"></iframe>
+    </div>
+  </section>
+
+  <section class="activity" id="activity"></section>
+
+  <p class="footnote" data-i18n>The flow shows what was done, in the order it was done: the host agent's steps as it reported them, the job's from its own records. Passing checks are bounded evidence, not proof of full equivalence.</p>
+</div>
+<script src="/wordmark.js"></script>
+<script src="/run-flow.js"></script>
+<script src="/run-dashboard.js"></script>
+<script src="/run-graph.js"></script>
+</body>
+</html>

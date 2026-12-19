@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src data:; base-uri 'none'; form-action 'none'">
+<title>{{TITLE}}</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body>
+<div class="wrap" id="app">
+  <noscript><p class="notice">This page draws a recorded nanolize run with its own script, which loads nothing from a network. Allow scripts for this file to see it.</p></noscript>
+</div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<!-- The function graph is the run page's own panel (run-graph.js). It stands here until the page moves it into its
+     section, reads the stage it shows from #detail-main as on the run page, and asks for /api/graph: this page
+     answers that request itself with the graph of the moment chosen, and nothing leaves the file. -->
+<div id="graph-host" hidden>
+  <div id="detail-main" hidden><div class="detail-h" data-stage="freeze"><span class="n">03</span></div></div>
+  <div id="detail-graph" class="fgraph" hidden></div>
+</div>
+<script type="application/json" id="trajectory-data">/*__DATA__*/null</script>
+<script>
+window.NANOLIZE_TRAJECTORY_GRAPH = null;  // set by the page: () => the function graph at the moment chosen
+window.fetch = async function (url, options) {
+  const answer = (status, value) => ({ok: status < 400, status, json: async () => value, headers: {get: () => null}});
+  if (String(url) !== "/api/graph" || typeof window.NANOLIZE_TRAJECTORY_GRAPH !== "function") return answer(404, {});
+  const graph = window.NANOLIZE_TRAJECTORY_GRAPH(), known = ((options || {}).headers || {})["If-None-Match"];
+  return known === '"' + graph.version + '"' ? answer(304, {}) : answer(200, graph);
+};
+</script>
+<script>
+/*__DASHBOARD__*/
+</script>
+<script>
+/*__GRAPH__*/
+</script>
+<script>
+/*__SCRIPT__*/
+</script>
+</body>
+</html>
