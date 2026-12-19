@@ -14,7 +14,7 @@ use crate::subberry::LaneConfig;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1697,6 +1697,1036 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
     }))
 }
 
+fn read_graph_json(graph_path: Option<&Path>) -> Option<Value> {
+    let path = graph_path?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+fn is_truthy_json(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn combine_check_states(states: &[&str]) -> &'static str {
+    if states.contains(&"failed") {
+        "failed"
+    } else if states.contains(&"pending") {
+        "pending"
+    } else if states.contains(&"partial")
+        || (states.contains(&"passed") && states.contains(&"untested"))
+    {
+        "partial"
+    } else if states.contains(&"passed") {
+        "passed"
+    } else {
+        "untested"
+    }
+}
+
+fn baseline_check_state(check: &Value) -> &'static str {
+    if check.get("group").and_then(Value::as_str) == Some("retired") {
+        return "retired";
+    }
+    match check.get("baseline").and_then(Value::as_str) {
+        Some("passed") => "passed",
+        Some("failed") => "failed",
+        Some("unstable") | Some("not_run") => "untested",
+        _ => "pending",
+    }
+}
+
+fn round_has_results(round: &Value) -> bool {
+    round
+        .get("checks")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+}
+
+fn round_check_state(check: &Value, round: &Value, has_results: bool) -> &'static str {
+    if check.get("group").and_then(Value::as_str) == Some("retired") {
+        return "retired";
+    }
+    let name = check.get("name").and_then(Value::as_str).unwrap_or("");
+    let status = round
+        .get("checks")
+        .and_then(|c| c.get(name))
+        .and_then(|c| c.get("status"))
+        .and_then(Value::as_str);
+    match status {
+        Some("passed") => "passed",
+        Some("failed") => "failed",
+        Some("untested") => "untested",
+        _ if has_results => "untested",
+        _ => "pending",
+    }
+}
+
+fn proven_state<'a>(state: &'a str, round: Option<&Value>) -> &'a str {
+    if state == "passed"
+        && let Some(st) = round.and_then(|r| r.get("status")).and_then(Value::as_str)
+        && st != "checks_passed"
+        && st != "regressed"
+    {
+        "partial"
+    } else {
+        state
+    }
+}
+
+fn milestone_reached(view: Option<&Value>, id: &str) -> bool {
+    let Some(v) = view else {
+        return false;
+    };
+    if let Some(found) = v
+        .get("flow")
+        .and_then(|f| f.get("milestones"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        })
+    {
+        return found.get("reached").and_then(Value::as_bool) == Some(true);
+    }
+    let job = v.get("job").filter(|j| j.is_object());
+    let progress = v.get("progress");
+    let ledger = progress.and_then(|p| p.get("ledger"));
+    match id {
+        "accepted" => {
+            ledger
+                .and_then(|l| l.get("candidates"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|c| c.get("accepted").and_then(Value::as_bool) == Some(true))
+                })
+                || progress
+                    .and_then(|p| p.get("counters"))
+                    .and_then(|c| c.get("accepted_attempt"))
+                    .is_some_and(|a| !a.is_null())
+                || progress
+                    .and_then(|p| p.get("attempts"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|a| {
+                            a.get("decision")
+                                .and_then(|d| d.get("behavior_accepted"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                        })
+                    })
+        }
+        "candidate" => {
+            ledger
+                .and_then(|l| l.get("candidates"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+                || progress
+                    .and_then(|p| p.get("attempts"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|a| a.get("head").is_some_and(|h| !h.is_null()))
+                    })
+        }
+        "delivered" => job
+            .and_then(|j| j.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| {
+                matches!(
+                    s,
+                    "succeeded" | "completed_with_gaps" | "delivered_with_failures"
+                )
+            }),
+        _ => false,
+    }
+}
+
+fn compute_written_leaves(
+    view: Option<&Value>,
+    leaves: &[String],
+    full_round: Option<&Value>,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Some(v) = view else {
+        return found;
+    };
+    if v.get("job").is_none_or(|j| !j.is_object()) || leaves.is_empty() {
+        return found;
+    }
+    let ledger = v.get("progress").and_then(|p| p.get("ledger"));
+    let delivered = milestone_reached(view, "delivered");
+    let accepted = milestone_reached(view, "accepted");
+    let full_non_partial = full_round.is_some_and(|r| {
+        r.get("partial_rewrite").and_then(Value::as_bool) != Some(true)
+    });
+    let layers = ledger
+        .and_then(|l| l.get("layers"))
+        .and_then(Value::as_array);
+    let implemented = if delivered || accepted || full_non_partial {
+        true
+    } else if let Some(arr) = layers.filter(|a| !a.is_empty()) {
+        arr.iter()
+            .filter(|item| item.is_object())
+            .all(|item| item.get("state").and_then(Value::as_str) == Some("done"))
+    } else {
+        milestone_reached(view, "candidate")
+    };
+    if implemented {
+        found.extend(leaves.iter().cloned());
+        return found;
+    }
+
+    let leaf_set: BTreeSet<&str> = leaves.iter().map(String::as_str).collect();
+    let mut scopes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let add_ids = |found: &mut BTreeSet<String>, ids: Option<&Value>| {
+        if let Some(arr) = ids.and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str()
+                    && leaf_set.contains(id)
+                {
+                    found.insert(id.to_string());
+                }
+            }
+        }
+    };
+    let note_scope =
+        |scopes: &mut BTreeMap<String, BTreeSet<String>>, scope: Option<&str>, ids: Option<&Value>| {
+            let Some(sc) = scope.filter(|s| !s.is_empty()) else {
+                return;
+            };
+            if let Some(arr) = ids.and_then(Value::as_array) {
+                let entry = scopes.entry(sc.to_string()).or_default();
+                for item in arr {
+                    if let Some(id) = item.as_str() {
+                        entry.insert(id.to_string());
+                    }
+                }
+            }
+        };
+
+    for list_val in [
+        v.get("flow").and_then(|f| f.get("steps")),
+        v.get("draft").and_then(|d| d.get("steps")),
+    ] {
+        if let Some(steps) = list_val.and_then(Value::as_array) {
+            for step in steps {
+                let detail = step.get("detail");
+                note_scope(
+                    &mut scopes,
+                    detail.and_then(|d| d.get("scope")).and_then(Value::as_str),
+                    detail.and_then(|d| d.get("writes")),
+                );
+                if let Some(authors) = detail
+                    .and_then(|d| d.get("authors"))
+                    .and_then(Value::as_array)
+                {
+                    for author in authors {
+                        note_scope(
+                            &mut scopes,
+                            author.get("scope").and_then(Value::as_str),
+                            author.get("capabilities"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(groups) = ledger
+        .and_then(|l| l.get("groups"))
+        .and_then(Value::as_array)
+    {
+        for group in groups {
+            if let Some(reqs) = group.get("requests").and_then(Value::as_array) {
+                for req in reqs {
+                    note_scope(
+                        &mut scopes,
+                        req.get("scope").and_then(Value::as_str),
+                        req.get("capabilities"),
+                    );
+                    if req.get("state").and_then(Value::as_str) == Some("ended")
+                        && req.get("status").and_then(Value::as_str) == Some("completed")
+                        && req.get("role").and_then(Value::as_str) != Some("reviewer")
+                    {
+                        add_ids(&mut found, req.get("capabilities"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut mine: BTreeMap<&str, &Value> = BTreeMap::new();
+    if let Some(steps) = v
+        .get("flow")
+        .and_then(|f| f.get("steps"))
+        .and_then(Value::as_array)
+    {
+        for step in steps {
+            if step.get("kind").and_then(Value::as_str) == Some("tool")
+                && let Some(id) = step.get("id").and_then(Value::as_str)
+            {
+                mine.insert(id, step);
+            }
+        }
+    }
+    let open_ops: BTreeSet<&str> = ledger
+        .and_then(|l| l.get("operations"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|op| op.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(writes) = ledger
+        .and_then(|l| l.get("writes"))
+        .and_then(Value::as_object)
+    {
+        for (id, ids) in writes {
+            let include = match mine.get(id.as_str()) {
+                Some(step) => {
+                    step.get("state").and_then(Value::as_str) == Some("done")
+                        && step.get("outcome").and_then(Value::as_str) == Some("completed")
+                        && step
+                            .get("detail")
+                            .and_then(|d| d.get("role"))
+                            .and_then(Value::as_str)
+                            != Some("reviewer")
+                }
+                None => !open_ops.contains(id.as_str()),
+            };
+            if include {
+                add_ids(&mut found, Some(ids));
+            }
+        }
+    }
+    if let Some(arr) = layers {
+        for layer in arr {
+            if layer.get("state").and_then(Value::as_str) == Some("done")
+                && let Some(layer_scopes) = layer.get("scopes").and_then(Value::as_array)
+            {
+                for sc in layer_scopes {
+                    if let Some(sc_name) = sc.as_str()
+                        && let Some(ids) = scopes.get(sc_name)
+                    {
+                        for id in ids {
+                            if leaf_set.contains(id.as_str()) {
+                                found.insert(id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let draft_status = v
+        .get("draft")
+        .and_then(|d| d.get("status"))
+        .and_then(Value::as_str);
+    if !matches!(draft_status, Some("failed") | Some("cancelled"))
+        && let Some(steps) = v
+            .get("draft")
+            .and_then(|d| d.get("steps"))
+            .and_then(Value::as_array)
+    {
+        for step in steps {
+            if step
+                .get("detail")
+                .and_then(|d| d.get("role"))
+                .and_then(Value::as_str)
+                == Some("reviewer")
+            {
+                continue;
+            }
+            if let Some(authors) = step
+                .get("detail")
+                .and_then(|d| d.get("authors"))
+                .and_then(Value::as_array)
+            {
+                for author in authors {
+                    if author.get("state").and_then(Value::as_str) == Some("ended")
+                        && author.get("status").and_then(Value::as_str) == Some("completed")
+                    {
+                        add_ids(&mut found, author.get("capabilities"));
+                    }
+                }
+            }
+            if step.get("kind").and_then(Value::as_str) == Some("tool")
+                && step.get("state").and_then(Value::as_str) == Some("done")
+                && step.get("outcome").and_then(Value::as_str) == Some("completed")
+            {
+                add_ids(&mut found, step.get("detail").and_then(|d| d.get("writes")));
+            }
+        }
+    }
+    found
+}
+
+/// Computes exact mutually exclusive leaf target counts matching `run-progress.js` `states()`.
+/// Guarantee: `verified + rewritten + decompiled + pending + failed == total_targets`.
+/// Harness (`kept.state == "whole"`) leaves are counted separately and excluded from `%`.
+fn compute_telemetry_counts(graph: Option<&Value>, live: Option<&Value>) -> Value {
+    let Some(g) = graph else {
+        return json!({
+            "total_targets": 0,
+            "verified": 0,
+            "rewritten": 0,
+            "decompiled": 0,
+            "pending": 0,
+            "failed": 0,
+            "harness": 0,
+            "pct_verified": 0,
+            "pct_mapped": 0
+        });
+    };
+
+    let mut nodes: BTreeMap<String, &Value> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    if let Some(arr) = g.get("nodes").and_then(Value::as_array) {
+        for node in arr {
+            if let Some(id) = node.get("id").and_then(Value::as_str)
+                && !nodes.contains_key(id)
+            {
+                nodes.insert(id.to_string(), node);
+                order.push(id.to_string());
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return json!({
+            "total_targets": 0,
+            "verified": 0,
+            "rewritten": 0,
+            "decompiled": 0,
+            "pending": 0,
+            "failed": 0,
+            "harness": 0,
+            "pct_verified": 0,
+            "pct_mapped": 0
+        });
+    }
+
+    let mut children: BTreeMap<String, Vec<String>> =
+        order.iter().map(|id| (id.clone(), Vec::new())).collect();
+    let mut roots: Vec<String> = Vec::new();
+    for id in &order {
+        let node = nodes[id];
+        let parent = node
+            .get("parent")
+            .and_then(Value::as_str)
+            .filter(|p| *p != id.as_str() && nodes.contains_key(*p));
+        match parent {
+            Some(p) => {
+                if let Some(list) = children.get_mut(p) {
+                    list.push(id.clone());
+                }
+            }
+            None => roots.push(id.clone()),
+        }
+    }
+
+    // Break parent cycles exactly like run-progress.js.
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    let walk = |reached: &mut BTreeSet<String>,
+                children: &BTreeMap<String, Vec<String>>,
+                start: &str| {
+        let mut stack = vec![start.to_string()];
+        while let Some(cur) = stack.pop() {
+            if !reached.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(kids) = children.get(&cur) {
+                for kid in kids {
+                    stack.push(kid.clone());
+                }
+            }
+        }
+    };
+    for root in roots.clone() {
+        walk(&mut reached, &children, &root);
+    }
+    for id in &order {
+        if reached.contains(id) {
+            continue;
+        }
+        if let Some(p) = nodes[id].get("parent").and_then(Value::as_str)
+            && let Some(siblings) = children.get_mut(p)
+        {
+            siblings.retain(|s| s != id);
+        }
+        roots.push(id.clone());
+        walk(&mut reached, &children, id);
+    }
+
+    let in_scope = |id: &str| {
+        nodes
+            .get(id)
+            .and_then(|n| n.get("in_scope"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    };
+    let leaves: Vec<String> = order
+        .iter()
+        .filter(|id| {
+            in_scope(id)
+                && !children
+                    .get(*id)
+                    .is_some_and(|kids| kids.iter().any(|k| in_scope(k)))
+        })
+        .cloned()
+        .collect();
+
+    let raw_checks: Vec<&Value> = g
+        .get("checks")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter(|c| c.is_object()).collect())
+        .unwrap_or_default();
+    let mut adapters: BTreeMap<String, String> = BTreeMap::new();
+    for check in &raw_checks {
+        if check.get("group").and_then(Value::as_str) != Some("retired")
+            && let Some(adapts) = check.get("adapts").and_then(Value::as_str)
+            && let Some(name) = check.get("name").and_then(Value::as_str)
+        {
+            adapters.insert(adapts.to_string(), name.to_string());
+        }
+    }
+    let mut assigned: BTreeMap<String, Vec<&Value>> =
+        order.iter().map(|id| (id.clone(), Vec::new())).collect();
+    for check in &raw_checks {
+        let named: Vec<&str> = check
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if named.is_empty() {
+            for root in &roots {
+                if let Some(bucket) = assigned.get_mut(root) {
+                    bucket.push(*check);
+                }
+            }
+        } else {
+            for id in named {
+                if let Some(bucket) = assigned.get_mut(id) {
+                    bucket.push(*check);
+                }
+            }
+        }
+    }
+
+    let full_round = g
+        .get("rounds")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|r| {
+                    r.is_object()
+                        && round_has_results(r)
+                        && r.get("complete").and_then(Value::as_bool) != Some(false)
+                })
+                .last()
+        });
+    let written = compute_written_leaves(live, &leaves, full_round);
+
+    let mut verified: u64 = 0;
+    let mut rewritten: u64 = 0;
+    let mut decompiled: u64 = 0;
+    let mut pending: u64 = 0;
+    let mut failed: u64 = 0;
+    let mut harness: u64 = 0;
+
+    for id in &leaves {
+        let node = nodes[id];
+        let kept_whole = node
+            .get("kept")
+            .and_then(|k| k.get("state"))
+            .and_then(Value::as_str)
+            == Some("whole");
+        if kept_whole {
+            harness += 1;
+            continue;
+        }
+
+        let live_checks: Vec<&Value> = assigned
+            .get(id)
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|c| {
+                        let grp = c.get("group").and_then(Value::as_str);
+                        let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                        let replaced = grp == Some("needs_adaptation") && adapters.contains_key(name);
+                        grp != Some("retired") && !replaced
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let base_states: Vec<&str> = live_checks.iter().map(|c| baseline_check_state(c)).collect();
+        let assignment_status = if base_states.is_empty() {
+            "untested"
+        } else {
+            combine_check_states(&base_states)
+        };
+        let marked = is_truthy_json(node.get("leaf_test"))
+            || node.get("uncovered").and_then(Value::as_bool) == Some(true);
+        let seen_base: Vec<&str> = base_states
+            .iter()
+            .copied()
+            .filter(|s| *s != "pending")
+            .collect();
+        let ready = !marked && !seen_base.is_empty() && combine_check_states(&seen_base) == "passed";
+        let has_write = written.contains(id);
+
+        if has_write && let Some(round) = full_round {
+            let verdict = round
+                .get("capabilities")
+                .and_then(Value::as_object)
+                .and_then(|caps| caps.get(id))
+                .and_then(Value::as_str);
+            let r_states: Vec<&str> = live_checks
+                .iter()
+                .map(|c| round_check_state(c, round, true))
+                .collect();
+            let raw_passed = r_states.iter().filter(|s| **s == "passed").count();
+            let raw_failed = r_states.iter().filter(|s| **s == "failed").count();
+            let nr_status = if r_states.is_empty() {
+                "untested"
+            } else {
+                proven_state(combine_check_states(&r_states), Some(round))
+            };
+            match verdict {
+                Some("failed") | Some("regressed") => failed += 1,
+                Some("passed") if !marked && raw_passed > 0 && raw_failed == 0 => verified += 1,
+                Some(_) => rewritten += 1,
+                None => match nr_status {
+                    "failed" => failed += 1,
+                    "passed" if !marked => verified += 1,
+                    _ => rewritten += 1,
+                },
+            }
+        } else if has_write {
+            rewritten += 1;
+        } else if full_round
+            .is_some_and(|r| r.get("partial_rewrite").and_then(Value::as_bool) == Some(true))
+            && assignment_status == "failed"
+        {
+            failed += 1;
+        } else if ready {
+            decompiled += 1;
+        } else {
+            pending += 1;
+        }
+    }
+
+    let total_targets = verified + rewritten + decompiled + pending + failed;
+    let pct_verified = if total_targets > 0 {
+        ((verified as f64 / total_targets as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
+    let pct_mapped = if total_targets > 0 {
+        (((verified + rewritten + decompiled) as f64 / total_targets as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
+
+    json!({
+        "total_targets": total_targets,
+        "verified": verified,
+        "rewritten": rewritten,
+        "decompiled": decompiled,
+        "pending": pending,
+        "failed": failed,
+        "harness": harness,
+        "pct_verified": pct_verified,
+        "pct_mapped": pct_mapped
+    })
+}
+
+fn build_telemetry_stages(cfg: &SkyServerConfig, live: Option<&Value>) -> Value {
+    let defs: &[(&str, &str)] = &[
+        ("discover", "1 Map"),
+        ("scope", "2 Target"),
+        ("freeze", "3 Decompile"),
+        ("rewrite", "4 Rewrite"),
+        ("verify", "5 Verify"),
+        ("deliver", "6 Deliver"),
+    ];
+    let has_plan = cfg.plan_path.as_ref().is_some_and(|p| p.is_file());
+    let model_states = live
+        .and_then(|v| v.get("model"))
+        .and_then(|m| m.get("states"))
+        .and_then(Value::as_array);
+    let stages_obj = live
+        .and_then(|v| v.get("stages"))
+        .and_then(Value::as_object);
+    let is_paused = live
+        .and_then(|v| v.get("model"))
+        .and_then(|m| m.get("paused"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || live
+            .and_then(|v| v.get("job"))
+            .and_then(|j| j.get("status"))
+            .and_then(Value::as_str)
+            == Some("paused");
+
+    let items: Vec<Value> = defs
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, label))| {
+            let mut st = stages_obj
+                .and_then(|m| m.get(*id))
+                .and_then(|s| s.get("status"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    model_states
+                        .and_then(|arr| arr.get(idx))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or_else(|| {
+                    if live.is_none() && idx == 0 && has_plan {
+                        "done"
+                    } else {
+                        "pending"
+                    }
+                })
+                .to_string();
+            if is_paused && (st == "running" || st == "active") {
+                st = "paused".to_string();
+            }
+            json!({
+                "id": id,
+                "label": label,
+                "state": st
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+fn build_telemetry_payload(cfg: &SkyServerConfig) -> Value {
+    let pc = PcStats::detect_local(&cfg.host);
+    let pc_val = serde_json::to_value(&pc).unwrap_or_else(|_| json!({}));
+    let live = read_live_state(cfg.state_path.as_deref());
+    let graph = read_graph_json(cfg.graph_path.as_deref());
+
+    let job_id = live
+        .as_ref()
+        .and_then(|v| v.get("job"))
+        .and_then(|j| j.get("job_id").or_else(|| j.get("id")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let job_status = live
+        .as_ref()
+        .and_then(|v| v.get("job"))
+        .and_then(|j| j.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("idle")
+        .to_string();
+    let source = if live.is_some() {
+        "state_file"
+    } else {
+        "idle_no_worker"
+    };
+
+    let counts = compute_telemetry_counts(graph.as_ref(), live.as_ref());
+    let worker_slots = live
+        .as_ref()
+        .and_then(|v| v.get("worker_slots"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let scaler = live
+        .as_ref()
+        .and_then(|v| v.get("scaler"))
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let activity = if let Some(act) = live
+        .as_ref()
+        .and_then(|v| v.get("activity"))
+        .filter(|v| v.is_object())
+    {
+        act.clone()
+    } else {
+        let active_slots = worker_slots
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|s| {
+                        matches!(
+                            s.get("state").and_then(Value::as_str),
+                            Some("running") | Some("active")
+                        )
+                    })
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        let c_verified = counts.get("verified").and_then(Value::as_u64).unwrap_or(0);
+        let c_failed = counts.get("failed").and_then(Value::as_u64).unwrap_or(0);
+        let c_pending = counts.get("pending").and_then(Value::as_u64).unwrap_or(0);
+        let c_decomp = counts.get("decompiled").and_then(Value::as_u64).unwrap_or(0);
+        let c_rewr = counts.get("rewritten").and_then(Value::as_u64).unwrap_or(0);
+        let is_live_job = matches!(job_status.as_str(), "running" | "queued" | "paused");
+        let queued = if is_live_job {
+            c_pending + c_decomp + c_rewr
+        } else {
+            0
+        };
+        json!({
+            "queued": queued,
+            "active": active_slots,
+            "done": c_verified,
+            "failed": c_failed,
+            "rate_per_min": Value::Null,
+            "eta_s": Value::Null
+        })
+    };
+
+    let stages = build_telemetry_stages(cfg, live.as_ref());
+
+    json!({
+        "schema_version": 1,
+        "pc": pc_val,
+        "job_status": job_status,
+        "job_id": job_id,
+        "source": source,
+        "worker_slots": worker_slots,
+        "activity": activity,
+        "scaler": scaler,
+        "stages": stages,
+        "counts": counts
+    })
+}
+
+fn handle_loop_start(cfg: &SkyServerConfig, body: &[u8]) -> (&'static str, String) {
+    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "invalid JSON body"}).to_string(),
+        );
+    };
+    let Some(obj) = req.as_object() else {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "request body must be a JSON object"}).to_string(),
+        );
+    };
+
+    let binary = obj
+        .get("binary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if binary.is_empty() || binary.starts_with('-') {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "binary path is required and cannot start with '-'"}).to_string(),
+        );
+    }
+    if !Path::new(binary).is_file() {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": format!("binary file not found: {binary}")}).to_string(),
+        );
+    }
+
+    let targets: Vec<String> = match obj.get("targets") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if targets.is_empty() {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "at least one target function or address is required"}).to_string(),
+        );
+    }
+    if let Some(bad) = targets.iter().find(|t| t.starts_with('-')) {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": format!("target cannot start with '-': {bad}")}).to_string(),
+        );
+    }
+
+    let out_dir_path = match obj.get("out_dir").and_then(Value::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            if s.starts_with('-') {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "out_dir cannot start with '-'"}).to_string(),
+                );
+            }
+            PathBuf::from(s)
+        }
+        _ => cfg
+            .state_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join("live-run")
+            }),
+    };
+    let out_dir_str = out_dir_path.to_string_lossy().to_string();
+
+    let max_scan: Option<usize> = match obj.get("max_scan").or_else(|| obj.get("max_workers")) {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if (1..=64).contains(&v) => Some(v as usize),
+            _ => {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "max_scan must be an integer between 1 and 64"}).to_string(),
+                );
+            }
+        },
+        _ => {
+            return (
+                "400 Bad Request",
+                json!({"ok": false, "error": "max_scan must be an integer between 1 and 64"}).to_string(),
+            );
+        }
+    };
+
+    let budget_usd: Option<f64> = match obj.get("budget_usd") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) if v.is_finite() && v >= 0.0 => Some((v * 100.0).round() / 100.0),
+            _ => {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "budget_usd must be a finite number >= 0"}).to_string(),
+                );
+            }
+        },
+        _ => {
+            return (
+                "400 Bad Request",
+                json!({"ok": false, "error": "budget_usd must be a finite number >= 0"}).to_string(),
+            );
+        }
+    };
+
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(t) = title
+        && t.starts_with('-')
+    {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "title cannot start with '-'"}).to_string(),
+        );
+    }
+
+    let store = obj
+        .get("store")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(s) = store
+        && s.starts_with('-')
+    {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "store cannot start with '-'"}).to_string(),
+        );
+    }
+
+    let zword = obj
+        .get("zword")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(z) = zword
+        && z.starts_with('-')
+    {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "zword cannot start with '-'"}).to_string(),
+        );
+    }
+
+    let mut args = vec![
+        "--binary".to_string(),
+        binary.to_string(),
+        "--targets".to_string(),
+        targets.join(","),
+        "--out-dir".to_string(),
+        out_dir_str.clone(),
+    ];
+    if let Some(n) = max_scan {
+        args.push("--max-scan".to_string());
+        args.push(n.to_string());
+    }
+    if let Some(b) = budget_usd {
+        args.push("--budget-usd".to_string());
+        args.push(format!("{b:.2}"));
+    }
+    if let Some(t) = title {
+        args.push("--title".to_string());
+        args.push(t.to_string());
+    }
+    if let Some(s) = store {
+        args.push("--store".to_string());
+        args.push(s.to_string());
+    }
+    if let Some(z) = zword {
+        args.push("--zword".to_string());
+        args.push(z.to_string());
+    }
+
+    let spawned = thread::Builder::new()
+        .name("sky-loop-runner".to_string())
+        .spawn(move || {
+            let _ = crate::engine_loop::run_loop_cli(&args);
+        });
+    if let Err(err) = spawned {
+        return (
+            "500 Internal Server Error",
+            json!({"ok": false, "error": format!("failed to spawn loop thread: {err}")}).to_string(),
+        );
+    }
+
+    (
+        "202 Accepted",
+        json!({
+            "ok": true,
+            "launched": true,
+            "binary": binary,
+            "targets": targets,
+            "out_dir": out_dir_str
+        })
+        .to_string(),
+    )
+}
+
 fn normalize_selection_for_a2ui(sel: &pe_gate::SelectionTable) -> Value {
     let functions: Vec<Value> = sel
         .functions
@@ -1786,8 +2816,232 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
 .rex-btn-danger {{ background: rgba(185,28,28,.45); border-color: rgba(248,113,113,.5); }}
 .rex-feedback {{ margin-top: 6px; font-size: 11px; min-height: 14px; color: #a7f3d0; }}
 .rex-feedback.err {{ color: #fca5a5; }}
+
+/* Hide misleading Nanolize running clock while paused or idle */
+body.rex-paused #time, body.rex-idle #time {{ display: none !important; }}
+body.rex-hud-active .ov-tools {{ top: 44px; }}
+body.rex-hud-active #foot > .ov-foot-row,
+body.rex-hud-active #foot > #bar,
+body.rex-hud-active #foot > #stages {{ display: none !important; }}
+
+/* New Run button beside Generative UI dock button */
+#rex-new-run-btn {{
+  position: fixed; right: 178px; bottom: 86px; z-index: 9998;
+  background: linear-gradient(135deg,#0891b2,#0e7490); color: #ecfeff;
+  border: 1px solid rgba(103,232,249,.48); border-radius: 999px;
+  padding: 9px 15px; font: 600 13px/1.1 system-ui,sans-serif; cursor: pointer;
+  box-shadow: 0 8px 28px rgba(8,145,178,.42); letter-spacing: .02em;
+}}
+#rex-new-run-btn:hover {{ filter: brightness(1.12); }}
+
+/* Top-left 6-stage strip */
+#rex-stages {{
+  position: fixed; top: 62px; left: 28px; z-index: 9990;
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  max-width: calc(100vw - 360px); pointer-events: auto;
+}}
+.rex-stage-pill {{
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px;
+  background: rgba(11,13,24,.76); backdrop-filter: blur(10px);
+  border: 1px solid rgba(148,163,184,.24);
+  color: #cbd5e1; font: 500 11px/1.1 ui-monospace,Consolas,monospace;
+}}
+.rex-stage-dot {{
+  width: 7px; height: 7px; border-radius: 50%; flex: none; background: #4b5568;
+}}
+.rex-stage-pill.st-done {{ border-color: rgba(118,185,0,.45); color: #e2f5bf; }}
+.rex-stage-pill.st-done .rex-stage-dot {{ background: #76b900; }}
+.rex-stage-pill.st-active {{ border-color: rgba(34,211,238,.55); color: #cffafe; }}
+.rex-stage-pill.st-active .rex-stage-dot {{
+  background: #22d3ee; box-shadow: 0 0 8px #22d3ee; animation: rex-pulse 1.3s ease-in-out infinite;
+}}
+.rex-stage-pill.st-paused {{ border-color: rgba(245,158,11,.55); color: #fef3c7; }}
+.rex-stage-pill.st-paused .rex-stage-dot {{ background: #f59e0b; }}
+.rex-stage-pill.st-failed {{ border-color: rgba(230,54,78,.55); color: #fecdd3; }}
+.rex-stage-pill.st-failed .rex-stage-dot {{ background: #e6364e; }}
+@keyframes rex-pulse {{ 0%,100% {{ opacity: 1; }} 50% {{ opacity: .35; }} }}
+
+/* Top-right compact live PC & Runners HUD */
+#rex-hud {{
+  position: fixed; top: 62px; right: 18px; width: 282px; z-index: 9990;
+  background: rgba(10,12,22,.82); backdrop-filter: blur(14px);
+  border: 1px solid rgba(148,163,184,.25); border-radius: 12px;
+  color: #e2e8f0; font: 11px/1.35 system-ui,sans-serif;
+  box-shadow: 0 10px 30px rgba(0,0,0,.45); overflow: hidden;
+}}
+#rex-hud-head {{
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 11px; border-bottom: 1px solid rgba(148,163,184,.18);
+}}
+#rex-hud-head strong {{ font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #a5f3fc; }}
+#rex-hud-toggle {{
+  background: transparent; color: #94a3b8; border: 1px solid rgba(148,163,184,.28);
+  border-radius: 5px; padding: 2px 7px; font: 500 10px/1.2 system-ui,sans-serif; cursor: pointer;
+}}
+#rex-hud-toggle:hover {{ color: #f8fafc; }}
+#rex-hud.collapsed #rex-hud-body {{ display: none; }}
+#rex-hud-body {{ padding: 9px 11px 10px; display: grid; gap: 7px; }}
+.rex-meter {{ display: grid; gap: 2px; }}
+.rex-meter-top {{ display: flex; justify-content: space-between; gap: 8px; font: 500 10.5px/1.2 ui-monospace,Consolas,monospace; color: #cbd5e1; }}
+.rex-meter-top span:first-child {{ color: #94a3b8; }}
+.rex-track {{ height: 5px; border-radius: 999px; background: rgba(71,85,105,.45); overflow: hidden; }}
+.rex-fill {{ height: 100%; border-radius: 999px; background: #22d3ee; transition: width .35s ease; }}
+.rex-fill.lvl-ok {{ background: #76b900; }}
+.rex-fill.lvl-warn {{ background: #f59e0b; }}
+.rex-fill.lvl-bad {{ background: #e6364e; }}
+.rex-fill.lvl-muted {{ background: #4b5568; }}
+.rex-hud-sep {{ height: 1px; background: rgba(148,163,184,.16); margin: 1px 0; }}
+.rex-slot-list {{ display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }}
+.rex-slot-pill {{
+  display: inline-block; padding: 2px 6px; border-radius: 6px; font: 500 10px/1.2 ui-monospace,Consolas,monospace;
+  background: rgba(34,211,238,.12); border: 1px solid rgba(34,211,238,.28); color: #cffafe;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}}
+.rex-slot-pill.idle {{ background: rgba(71,85,105,.25); border-color: rgba(148,163,184,.2); color: #94a3b8; }}
+.rex-slot-pill.fail {{ background: rgba(230,54,78,.16); border-color: rgba(230,54,78,.4); color: #fecdd3; }}
+.rex-hud-line {{ font: 500 10.5px/1.3 ui-monospace,Consolas,monospace; color: #cbd5e1; }}
+.rex-scaler-line {{ font-size: 10.5px; color: #94a3b8; line-height: 1.3; }}
+
+/* Truthful 1-to-1 bottom progress bar */
+#rex-bar-wrap {{ display: grid; gap: 7px; width: 100%; }}
+.rex-bar-top {{ display: flex; align-items: baseline; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; }}
+.rex-bar-legend {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font: 500 12px/1.3 ui-monospace,Consolas,monospace; color: #e2e8f0; }}
+.rex-leg-item {{ display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }}
+.rex-swatch {{ width: 9px; height: 9px; border-radius: 50%; flex: none; }}
+.rex-harness-pill {{
+  display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px;
+  background: rgba(122,182,255,.15); border: 1px solid rgba(122,182,255,.4); color: #bfdbfe; font-size: 11px;
+}}
+.rex-bar-pct {{ font: 600 13px/1.2 ui-monospace,Consolas,monospace; color: #f8fafc; white-space: nowrap; }}
+.rex-stack-bar {{
+  display: flex; width: 100%; height: 9px; border-radius: 999px; overflow: hidden;
+  background: rgba(75,85,104,.35); border: 1px solid rgba(148,163,184,.2);
+}}
+.rex-seg {{ height: 100%; transition: width .35s ease; }}
+.rex-bar-note {{ font-size: 10.5px; color: #94a3b8; }}
+
+/* Guided New Run Wizard modal */
+#rex-wizard-backdrop {{
+  position: fixed; inset: 0; z-index: 10010; display: none; align-items: center; justify-content: center;
+  background: rgba(4,6,14,.74); backdrop-filter: blur(8px); padding: 16px;
+}}
+#rex-wizard-backdrop.open {{ display: flex; }}
+#rex-wizard {{
+  width: min(560px, 96vw); max-height: 92vh; overflow-y: auto;
+  background: rgba(13,15,28,.97); border: 1px solid rgba(103,232,249,.34); border-radius: 14px;
+  color: #e2e8f0; font: 13px/1.45 system-ui,sans-serif; box-shadow: 0 24px 64px rgba(0,0,0,.65);
+  display: flex; flex-direction: column;
+}}
+#rex-wiz-head {{
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 18px; border-bottom: 1px solid rgba(148,163,184,.2);
+}}
+#rex-wiz-head strong {{ font-size: 15px; color: #cffafe; }}
+#rex-wiz-steps {{ display: flex; gap: 6px; padding: 10px 18px 0; flex-wrap: wrap; }}
+.rex-wiz-step-tag {{
+  padding: 3px 9px; border-radius: 999px; font: 600 11px/1.2 ui-monospace,Consolas,monospace;
+  background: rgba(71,85,105,.3); color: #94a3b8; border: 1px solid rgba(148,163,184,.22);
+}}
+.rex-wiz-step-tag.active {{ background: rgba(8,145,178,.28); color: #cffafe; border-color: rgba(103,232,249,.55); }}
+.rex-wiz-step-tag.done {{ background: rgba(118,185,0,.18); color: #d9f99d; border-color: rgba(118,185,0,.45); }}
+#rex-wiz-body {{ padding: 14px 18px; display: grid; gap: 12px; }}
+.rex-wiz-pane {{ display: none; gap: 10px; }}
+.rex-wiz-pane.active {{ display: grid; }}
+.rex-wiz-pane label {{ display: grid; gap: 4px; font-size: 12px; color: #cbd5e1; }}
+.rex-wiz-pane input[type="text"], .rex-wiz-pane input[type="number"], .rex-wiz-pane textarea {{
+  background: rgba(6,8,16,.92); color: #f8fafc; border: 1px solid rgba(148,163,184,.35);
+  border-radius: 7px; padding: 7px 10px; font: 12px/1.35 ui-monospace,Consolas,monospace;
+}}
+.rex-wiz-pane textarea {{ min-height: 68px; resize: vertical; }}
+.rex-wiz-rec {{
+  padding: 9px 11px; border-radius: 8px;
+  background: rgba(8,145,178,.14); border: 1px solid rgba(103,232,249,.32); color: #cffafe; font-size: 12px;
+}}
+.rex-preset-row {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+.rex-preset {{
+  background: rgba(30,41,59,.85); color: #e2e8f0; border: 1px solid rgba(148,163,184,.32);
+  border-radius: 8px; padding: 7px 12px; font: 600 12px/1.2 system-ui,sans-serif; cursor: pointer;
+}}
+.rex-preset.selected {{ background: rgba(8,145,178,.32); border-color: rgba(103,232,249,.65); color: #ecfeff; }}
+.rex-wiz-check {{ display: flex !important; flex-direction: row; align-items: center; gap: 8px; cursor: pointer; }}
+#rex-wiz-foot {{
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 12px 18px 14px; border-top: 1px solid rgba(148,163,184,.2);
+}}
 </style>
+<div id="rex-stages" aria-label="Pipeline stages"></div>
+<aside id="rex-hud" aria-label="Live PC and Workers Telemetry">
+  <div id="rex-hud-head">
+    <strong>Live PC &amp; Runners</strong>
+    <button id="rex-hud-toggle" type="button" title="Collapse or expand telemetry">Hide</button>
+  </div>
+  <div id="rex-hud-body"><div class="rex-hud-line">Reading telemetry&hellip;</div></div>
+</aside>
+<button id="rex-new-run-btn" type="button" title="Start a guided live run">&#65291; New Run</button>
 <button id="rex-dock-btn" type="button" title="Open Sub-REx64 Generative UI">&#9889; {safe_title} UI</button>
+<div id="rex-wizard-backdrop" role="dialog" aria-modal="true" aria-labelledby="rex-wiz-title">
+  <div id="rex-wizard">
+    <div id="rex-wiz-head">
+      <strong id="rex-wiz-title">&#65291; New Live Run &middot; {safe_title}</strong>
+      <button id="rex-wiz-close" type="button" class="rex-btn">Close</button>
+    </div>
+    <div id="rex-wiz-steps">
+      <span class="rex-wiz-step-tag active" data-step-tag="1">1 Target</span>
+      <span class="rex-wiz-step-tag" data-step-tag="2">2 Agents</span>
+      <span class="rex-wiz-step-tag" data-step-tag="3">3 Limits</span>
+      <span class="rex-wiz-step-tag" data-step-tag="4">4 Review &amp; Launch</span>
+    </div>
+    <div id="rex-wiz-body">
+      <div class="rex-wiz-pane active" data-pane="1">
+        <label>Binary Path (.exe / .dll)
+          <input id="rex-wiz-binary" type="text" placeholder="C:\path\to\target.exe" autocomplete="off">
+        </label>
+        <label>Target Functions / Addresses (comma-separated)
+          <textarea id="rex-wiz-targets" placeholder="0x140625160, 0x1419568e0"></textarea>
+        </label>
+        <label>Run Title
+          <input id="rex-wiz-title-in" type="text" value="{safe_title} Live Run">
+        </label>
+        <label>Output Directory (optional, defaults beside state.json)
+          <input id="rex-wiz-outdir" type="text" placeholder="leave blank for default">
+        </label>
+      </div>
+      <div class="rex-wiz-pane" data-pane="2">
+        <div style="color:#cbd5e1;font-size:12px">Starts at 1 worker, watches live CPU / RAM / Disk / GPU / VRAM, scales up on headroom &amp; backs off on pressure.</div>
+        <div class="rex-wiz-rec" id="rex-wiz-rec">Checking live PC headroom&hellip;</div>
+        <div class="rex-preset-row">
+          <button type="button" class="rex-preset" data-ceiling="2">Conservative 2</button>
+          <button type="button" class="rex-preset selected" data-ceiling="6">Balanced 6 (rec)</button>
+          <button type="button" class="rex-preset" data-ceiling="12">Fast 12</button>
+        </div>
+        <label>Custom Max Workers Ceiling (1&ndash;64)
+          <input id="rex-wiz-max-scan" type="number" min="1" max="64" value="6">
+        </label>
+      </div>
+      <div class="rex-wiz-pane" data-pane="3">
+        <label>Budget Limit (USD, 0 = no cap)
+          <input id="rex-wiz-budget" type="number" min="0" step="0.01" value="10.00">
+        </label>
+        <label class="rex-wiz-check">
+          <input id="rex-wiz-approval" type="checkbox" checked>
+          <span>Require Owner Approval before risky actions</span>
+        </label>
+      </div>
+      <div class="rex-wiz-pane" data-pane="4">
+        <div class="rex-card" style="margin:0"><h3 style="margin-bottom:6px">Launch Summary</h3><div class="rex-kv" id="rex-wiz-review"></div></div>
+        <div class="rex-feedback" id="rex-wiz-fb"></div>
+      </div>
+    </div>
+    <div id="rex-wiz-foot">
+      <button type="button" class="rex-btn" id="rex-wiz-back">Back</button>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" class="rex-btn rex-btn-primary" id="rex-wiz-next">Next</button>
+        <button type="button" class="rex-btn rex-btn-primary" id="rex-wiz-launch" style="display:none">Launch Live Run</button>
+      </div>
+    </div>
+  </div>
+</div>
 <aside id="rex-dock" aria-label="Sub-REx64 Generative UI">
   <div id="rex-dock-head">
     <strong>&#9889; {safe_title} &middot; Generative UI (A2UI v0.9.1)</strong>
@@ -2015,6 +3269,317 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
     }}
   }}
   window.__rexDockLoad = load;
+
+  // --- Always-visible HUD, truthful 1-to-1 bottom bar & Guided New Run Wizard ---
+  const stagesEl = document.getElementById('rex-stages');
+  const hudEl = document.getElementById('rex-hud');
+  const hudBody = document.getElementById('rex-hud-body');
+  const hudToggle = document.getElementById('rex-hud-toggle');
+  const footEl = document.getElementById('foot');
+  let barWrap = null;
+  if (footEl) {{
+    document.body.classList.add('rex-hud-active');
+    barWrap = document.createElement('div');
+    barWrap.id = 'rex-bar-wrap';
+    footEl.insertBefore(barWrap, footEl.firstChild);
+  }}
+  if (hudToggle && hudEl) {{
+    hudToggle.addEventListener('click', () => {{
+      const collapsed = hudEl.classList.toggle('collapsed');
+      hudToggle.textContent = collapsed ? 'Show' : 'Hide';
+    }});
+  }}
+  const fmtNum = (v, d) => (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(d) : null;
+  const clampPct = (v) => (typeof v === 'number' && Number.isFinite(v)) ? Math.max(0, Math.min(100, v)) : 0;
+  const meterHtml = (label, text, pct, cls) => `
+    <div class="rex-meter">
+      <div class="rex-meter-top"><span>${{esc(label)}}</span><span>${{esc(text)}}</span></div>
+      <div class="rex-track"><div class="rex-fill ${{esc(cls)}}" style="width:${{clampPct(pct).toFixed(1)}}%"></div></div>
+    </div>`;
+  let lastTel = null;
+
+  function renderStages(stages) {{
+    if (!stagesEl) return;
+    const list = Array.isArray(stages) && stages.length ? stages : [
+      {{ label: '1 Map', state: 'pending' }},
+      {{ label: '2 Target', state: 'pending' }},
+      {{ label: '3 Decompile', state: 'pending' }},
+      {{ label: '4 Rewrite', state: 'pending' }},
+      {{ label: '5 Verify', state: 'pending' }},
+      {{ label: '6 Deliver', state: 'pending' }},
+    ];
+    stagesEl.innerHTML = list.map(st => {{
+      const raw = String(st.state || 'pending').toLowerCase();
+      let cls = 'st-pending';
+      if (raw === 'done' || raw === 'passed' || raw === 'succeeded') cls = 'st-done';
+      else if (raw === 'running' || raw === 'active') cls = 'st-active';
+      else if (raw === 'paused' || raw === 'completed_with_gaps') cls = 'st-paused';
+      else if (raw === 'failed' || raw === 'cancelled') cls = 'st-failed';
+      return `<span class="rex-stage-pill ${{cls}}" title="${{esc(raw)}}"><i class="rex-stage-dot"></i>${{esc(st.label || st.id || '')}}</span>`;
+    }}).join('');
+  }}
+
+  function renderHud(data) {{
+    if (!hudBody) return;
+    const pc = data.pc || {{}};
+    const act = data.activity || {{}};
+    const slots = Array.isArray(data.worker_slots) ? data.worker_slots : [];
+    const scaler = data.scaler && typeof data.scaler === 'object' ? data.scaler : null;
+
+    const threads = pc.logical_threads != null ? `${{pc.logical_threads}}t` : '';
+    const cpuPct = typeof pc.cpu_percent === 'number' && Number.isFinite(pc.cpu_percent) ? pc.cpu_percent : null;
+    const cpuCls = cpuPct == null ? 'lvl-muted' : cpuPct >= 88 ? 'lvl-bad' : cpuPct >= 70 ? 'lvl-warn' : 'lvl-ok';
+    const cpuRow = meterHtml('CPU', cpuPct != null ? `${{cpuPct.toFixed(0)}}% ${{threads}}` : `N/A ${{threads}}`, cpuPct ?? 0, cpuCls);
+
+    const ramUsed = fmtNum(pc.ram_used_gb, 1);
+    const ramTotal = fmtNum(pc.ram_total_gb, 1);
+    const ramPct = (pc.ram_used_gb != null && pc.ram_total_gb > 0) ? (pc.ram_used_gb / pc.ram_total_gb) * 100 : null;
+    const ramCls = ramPct == null ? 'lvl-muted' : ramPct >= 90 ? 'lvl-bad' : ramPct >= 78 ? 'lvl-warn' : 'lvl-ok';
+    const ramRow = meterHtml('RAM', (ramUsed && ramTotal) ? `${{ramUsed}}/${{ramTotal}} GB` : 'N/A', ramPct ?? 0, ramCls);
+
+    const diskFree = (typeof pc.disk_free_gb === 'number' && Number.isFinite(pc.disk_free_gb)) ? pc.disk_free_gb : null;
+    const diskTotal = (typeof pc.disk_total_gb === 'number' && Number.isFinite(pc.disk_total_gb)) ? pc.disk_total_gb : null;
+    const diskDrive = pc.disk_drive ? ` ${{pc.disk_drive}}` : '';
+    let diskUsedPct = 0, diskCls = 'lvl-muted', diskText = 'N/A';
+    if (diskFree != null && diskTotal != null && diskTotal > 0) {{
+      const freePct = (diskFree / diskTotal) * 100;
+      diskUsedPct = 100 - freePct;
+      diskCls = diskFree < 10 ? 'lvl-bad' : freePct < 15 ? 'lvl-warn' : 'lvl-ok';
+      diskText = `${{diskFree.toFixed(1)}} GB free${{diskDrive}}`;
+    }} else if (diskFree != null) {{
+      diskCls = diskFree < 10 ? 'lvl-bad' : 'lvl-ok';
+      diskText = `${{diskFree.toFixed(1)}} GB free${{diskDrive}}`;
+    }}
+    const diskRow = meterHtml('Disk', diskText, diskUsedPct, diskCls);
+
+    const gpuPct = (typeof pc.gpu_percent === 'number' && Number.isFinite(pc.gpu_percent)) ? pc.gpu_percent : null;
+    const gpuTemp = (typeof pc.gpu_temp_c === 'number' && Number.isFinite(pc.gpu_temp_c)) ? pc.gpu_temp_c : null;
+    const gpuCls = gpuTemp != null && gpuTemp > 83 ? 'lvl-bad' : gpuTemp != null && gpuTemp > 75 ? 'lvl-warn' : gpuPct != null ? 'lvl-ok' : 'lvl-muted';
+    const gpuText = gpuPct != null ? `${{gpuPct.toFixed(0)}}%${{gpuTemp != null ? ' · ' + gpuTemp.toFixed(0) + '°C' : ''}}` : (gpuTemp != null ? `${{gpuTemp.toFixed(0)}}°C` : 'N/A');
+    const gpuRow = meterHtml('GPU', gpuText, gpuPct ?? 0, gpuCls);
+
+    const vramUsed = fmtNum(pc.vram_used_gb, 1);
+    const vramTotal = fmtNum(pc.vram_total_gb, 1);
+    const vramPct = (pc.vram_used_gb != null && pc.vram_total_gb > 0) ? (pc.vram_used_gb / pc.vram_total_gb) * 100 : null;
+    const vramCls = vramPct == null ? 'lvl-muted' : vramPct >= 92 ? 'lvl-bad' : vramPct >= 80 ? 'lvl-warn' : 'lvl-ok';
+    const vramRow = meterHtml('VRAM', (vramUsed && vramTotal) ? `${{vramUsed}}/${{vramTotal}} GB` : 'N/A', vramPct ?? 0, vramCls);
+
+    const activeWorkers = act.active != null ? Number(act.active) : slots.filter(s => s.state === 'running' || s.state === 'active').length;
+    const targetWorkers = scaler && scaler.target_workers != null ? scaler.target_workers : (slots.length || 0);
+    const maxWorkers = scaler && scaler.max_workers != null ? scaler.max_workers : (scaler && scaler.ceiling != null ? scaler.ceiling : '-');
+    const slotHtml = slots.length
+      ? slots.slice(0, 6).map((s, idx) => {{
+          const st = String(s.state || 'idle');
+          const cls = st === 'failed' ? 'fail' : (st === 'running' || st === 'active') ? '' : 'idle';
+          const name = s.label || s.slot_id || `W${{idx + 1}}`;
+          const task = s.task || s.target || s.phase || st;
+          const el = s.elapsed_s != null ? ` · ${{Number(s.elapsed_s).toFixed(1)}}s` : (s.duration_ms != null ? ` · ${{(Number(s.duration_ms)/1000).toFixed(1)}}s` : '');
+          return `<span class="rex-slot-pill ${{cls}}" title="${{esc(name + ' ' + task)}}">${{esc(name)}} · ${{esc(task)}}${{esc(el)}}</span>`;
+        }}).join('')
+      : `<span class="rex-slot-pill idle">Idle &mdash; no worker running</span>`;
+
+    const rateTxt = (typeof act.rate_per_min === 'number' && Number.isFinite(act.rate_per_min)) ? `${{act.rate_per_min.toFixed(1)}}/m` : '—';
+    const etaTxt = (typeof act.eta_s === 'number' && Number.isFinite(act.eta_s)) ? `${{Math.round(act.eta_s)}}s` : '—';
+    const actLine = `q:${{esc(act.queued ?? 0)}} · a:${{esc(activeWorkers)}} · ok:${{esc(act.done ?? 0)}} · f:${{esc(act.failed ?? 0)}} · ${{esc(rateTxt)}} · ETA ${{esc(etaTxt)}}`;
+    const scalerReason = (scaler && scaler.last_decision && scaler.last_decision.reason)
+      ? String(scaler.last_decision.reason)
+      : (data.job_status === 'idle' ? 'Idle' : 'Running with current worker ceiling');
+
+    hudBody.innerHTML = [
+      cpuRow, ramRow, diskRow, gpuRow, vramRow,
+      `<div class="rex-hud-sep"></div>`,
+      `<div class="rex-hud-line">Workers: <strong>${{esc(activeWorkers)}}</strong> / ${{esc(targetWorkers)}} (${{esc(maxWorkers)}})</div>`,
+      `<div class="rex-slot-list">${{slotHtml}}</div>`,
+      `<div class="rex-hud-sep"></div>`,
+      `<div class="rex-hud-line">${{actLine}}</div>`,
+      `<div class="rex-scaler-line">${{esc(scalerReason)}}</div>`,
+    ].join('');
+  }}
+
+  function renderBottomBar(counts) {{
+    if (!barWrap) return;
+    const c = counts || {{}};
+    const total = Number(c.total_targets || 0);
+    const verified = Number(c.verified || 0);
+    const rewritten = Number(c.rewritten || 0);
+    const decompiled = Number(c.decompiled || 0);
+    const pending = Number(c.pending || 0);
+    const failed = Number(c.failed || 0);
+    const harness = Number(c.harness || 0);
+    const pctVer = Number(c.pct_verified || 0);
+    const pctMap = Number(c.pct_mapped || 0);
+    const segW = (n) => total > 0 ? ((n / total) * 100).toFixed(3) : '0';
+
+    const legendItems = [
+      `<span class="rex-leg-item"><i class="rex-swatch" style="background:#76b900"></i>Verified ${{verified}}</span>`,
+      rewritten > 0 ? `<span class="rex-leg-item"><i class="rex-swatch" style="background:#467608"></i>Rewritten ${{rewritten}}</span>` : '',
+      `<span class="rex-leg-item"><i class="rex-swatch" style="background:#e6ecff"></i>Decompiled ${{decompiled}}</span>`,
+      `<span class="rex-leg-item"><i class="rex-swatch" style="background:#4b5568"></i>Pending ${{pending}}</span>`,
+      `<span class="rex-leg-item"><i class="rex-swatch" style="background:#e6364e"></i>Failed ${{failed}}</span>`,
+      `<span class="rex-harness-pill"><i class="rex-swatch" style="background:#7ab6ff"></i>Harness ${{harness}}</span>`,
+      `<span style="color:#94a3b8">(${{total}} targets)</span>`,
+    ].filter(Boolean).join(' · ');
+
+    barWrap.innerHTML = `
+      <div class="rex-bar-top">
+        <div class="rex-bar-legend" title="Parent stars glow red/green to summarize their branch; counts above are exact targets only.">${{legendItems}}</div>
+        <div class="rex-bar-pct">${{pctVer}}% verified &middot; ${{pctMap}}% decompiled</div>
+      </div>
+      <div class="rex-stack-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${{pctVer}}" title="Parent stars glow red/green to summarize their branch; counts above are exact targets only.">
+        <div class="rex-seg" style="width:${{segW(verified)}}%;background:#76b900"></div>
+        ${{rewritten > 0 ? `<div class="rex-seg" style="width:${{segW(rewritten)}}%;background:#467608"></div>` : ''}}
+        <div class="rex-seg" style="width:${{segW(decompiled)}}%;background:#e6ecff"></div>
+        <div class="rex-seg" style="width:${{segW(pending)}}%;background:#4b5568"></div>
+        <div class="rex-seg" style="width:${{segW(failed)}}%;background:#e6364e"></div>
+      </div>
+      <div class="rex-bar-note">Parent stars glow red/green to summarize their branch; counts above are exact targets only.</div>
+    `;
+  }}
+
+  function recommendCeiling(pc) {{
+    const threads = Number(pc && pc.logical_threads) || 4;
+    const ramFree = (pc && pc.ram_total_gb != null && pc.ram_used_gb != null) ? (pc.ram_total_gb - pc.ram_used_gb) : null;
+    const diskFree = (pc && pc.disk_free_gb != null) ? Number(pc.disk_free_gb) : null;
+    let rec = Math.max(1, Math.min(12, Math.floor(threads / 2)));
+    if (ramFree != null && ramFree < 6) rec = Math.min(rec, 2);
+    if (diskFree != null && diskFree < 15) rec = Math.min(rec, 2);
+    return rec;
+  }}
+
+  function updateWizardRec(data) {{
+    const el = document.getElementById('rex-wiz-rec');
+    if (!el || !data || !data.pc) return;
+    const pc = data.pc;
+    const rec = recommendCeiling(pc);
+    const bits = [`${{pc.logical_threads || '?'}} threads`];
+    if (pc.cpu_percent != null) bits.push(`CPU ${{Number(pc.cpu_percent).toFixed(0)}}%`);
+    if (pc.ram_total_gb != null && pc.ram_used_gb != null) bits.push(`RAM ${{(pc.ram_total_gb - pc.ram_used_gb).toFixed(1)}} GB free`);
+    if (pc.disk_free_gb != null) bits.push(`Disk ${{Number(pc.disk_free_gb).toFixed(1)}} GB free`);
+    if (pc.vram_total_gb != null && pc.vram_used_gb != null) bits.push(`VRAM ${{(pc.vram_total_gb - pc.vram_used_gb).toFixed(1)}} GB free`);
+    el.textContent = `Live PC headroom (${{bits.join(' · ')}}) -> Recommended max ceiling: ${{rec}} workers (starts low at 1).`;
+  }}
+
+  async function pollTelemetry() {{
+    try {{
+      const res = await fetch('/api/telemetry', {{ cache: 'no-store' }});
+      if (!res.ok) return;
+      const data = await res.json();
+      lastTel = data;
+      const st = String(data.job_status || 'idle').toLowerCase();
+      document.body.classList.toggle('rex-paused', st === 'paused');
+      document.body.classList.toggle('rex-idle', st === 'idle');
+      renderStages(data.stages);
+      renderHud(data);
+      renderBottomBar(data.counts);
+      updateWizardRec(data);
+    }} catch (_e) {{}}
+  }}
+
+  pollTelemetry();
+  setInterval(pollTelemetry, 2000);
+
+  // Guided 4-step New Run Wizard
+  const wizBtn = document.getElementById('rex-new-run-btn');
+  const wizBackdrop = document.getElementById('rex-wizard-backdrop');
+  const wizClose = document.getElementById('rex-wiz-close');
+  const wizBack = document.getElementById('rex-wiz-back');
+  const wizNext = document.getElementById('rex-wiz-next');
+  const wizLaunch = document.getElementById('rex-wiz-launch');
+  const wizFb = document.getElementById('rex-wiz-fb');
+  let wizStep = 1;
+
+  const setWizStep = (n) => {{
+    wizStep = Math.max(1, Math.min(4, n));
+    for (const pane of wizBackdrop.querySelectorAll('.rex-wiz-pane')) {{
+      pane.classList.toggle('active', Number(pane.dataset.pane) === wizStep);
+    }}
+    for (const tag of wizBackdrop.querySelectorAll('.rex-wiz-step-tag')) {{
+      const k = Number(tag.dataset.stepTag);
+      tag.classList.toggle('active', k === wizStep);
+      tag.classList.toggle('done', k < wizStep);
+    }}
+    wizBack.disabled = wizStep === 1;
+    wizNext.style.display = wizStep < 4 ? 'inline-block' : 'none';
+    wizLaunch.style.display = wizStep === 4 ? 'inline-block' : 'none';
+    if (wizStep === 4) {{
+      const rev = document.getElementById('rex-wiz-review');
+      const bin = document.getElementById('rex-wiz-binary').value.trim();
+      const tgt = document.getElementById('rex-wiz-targets').value.trim();
+      const ttl = document.getElementById('rex-wiz-title-in').value.trim();
+      const out = document.getElementById('rex-wiz-outdir').value.trim() || '(default beside state.json)';
+      const maxS = document.getElementById('rex-wiz-max-scan').value.trim();
+      const bud = document.getElementById('rex-wiz-budget').value.trim();
+      const app = document.getElementById('rex-wiz-approval').checked ? 'Required' : 'Off';
+      rev.innerHTML = [
+        `<span>Binary</span><span>${{esc(bin || '(missing)')}}</span>`,
+        `<span>Targets</span><span>${{esc(tgt || '(missing)')}}</span>`,
+        `<span>Title</span><span>${{esc(ttl)}}</span>`,
+        `<span>Out Dir</span><span>${{esc(out)}}</span>`,
+        `<span>Max Workers</span><span>${{esc(maxS)}} (starts at 1)</span>`,
+        `<span>Budget</span><span>$${{esc(bud)}}</span>`,
+        `<span>Approval</span><span>${{esc(app)}}</span>`,
+      ].join('');
+    }}
+  }};
+
+  if (wizBtn && wizBackdrop) {{
+    wizBtn.addEventListener('click', () => {{
+      wizFb.textContent = '';
+      wizFb.className = 'rex-feedback';
+      setWizStep(1);
+      if (lastTel) updateWizardRec(lastTel);
+      wizBackdrop.classList.add('open');
+    }});
+    wizClose.addEventListener('click', () => wizBackdrop.classList.remove('open'));
+    wizBackdrop.addEventListener('click', (ev) => {{ if (ev.target === wizBackdrop) wizBackdrop.classList.remove('open'); }});
+    wizBack.addEventListener('click', () => setWizStep(wizStep - 1));
+    wizNext.addEventListener('click', () => setWizStep(wizStep + 1));
+    const maxInput = document.getElementById('rex-wiz-max-scan');
+    for (const pBtn of wizBackdrop.querySelectorAll('.rex-preset')) {{
+      pBtn.addEventListener('click', () => {{
+        for (const b of wizBackdrop.querySelectorAll('.rex-preset')) b.classList.remove('selected');
+        pBtn.classList.add('selected');
+        maxInput.value = pBtn.dataset.ceiling;
+      }});
+    }}
+    wizLaunch.addEventListener('click', async () => {{
+      const binary = document.getElementById('rex-wiz-binary').value.trim();
+      const targets = document.getElementById('rex-wiz-targets').value.split(',').map(s => s.trim()).filter(Boolean);
+      const titleVal = document.getElementById('rex-wiz-title-in').value.trim();
+      const outDir = document.getElementById('rex-wiz-outdir').value.trim();
+      const maxScan = Number(maxInput.value);
+      const budgetUsd = Number(document.getElementById('rex-wiz-budget').value);
+      wizFb.textContent = 'Launching live run...';
+      wizFb.className = 'rex-feedback';
+      wizLaunch.disabled = true;
+      try {{
+        const payload = {{ binary, targets }};
+        if (titleVal) payload.title = titleVal;
+        if (outDir) payload.out_dir = outDir;
+        if (Number.isInteger(maxScan) && maxScan >= 1 && maxScan <= 64) payload.max_scan = maxScan;
+        if (Number.isFinite(budgetUsd) && budgetUsd >= 0) payload.budget_usd = budgetUsd;
+        const res = await fetch('/api/loop/start', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(payload),
+        }});
+        const out = await res.json().catch(() => ({{}}));
+        if (!res.ok || out.ok === false) {{
+          wizFb.textContent = out.error || `Launch failed (${{res.status}})`;
+          wizFb.className = 'rex-feedback err';
+          wizLaunch.disabled = false;
+          return;
+        }}
+        wizLaunch.disabled = false;
+        wizBackdrop.classList.remove('open');
+        pollTelemetry();
+      }} catch (err) {{
+        wizFb.textContent = `Launch error: ${{err}}`;
+        wizFb.className = 'rex-feedback err';
+        wizLaunch.disabled = false;
+      }}
+    }});
+  }}
 }})();
 </script>
 "#
@@ -2180,6 +3745,16 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
             );
             return;
         }
+        if path == "/api/loop/start" {
+            let (status, resp) = handle_loop_start(&state.cfg, &body);
+            write_http(
+                &mut stream,
+                status,
+                "application/json; charset=utf-8",
+                resp.as_bytes(),
+            );
+            return;
+        }
         if let Some(rest) = path.strip_prefix("/api/jobs/")
             && let Some((job_id, action)) = rest.split_once('/')
             && !job_id.is_empty()
@@ -2206,6 +3781,7 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
                 | "/api/catalog"
                 | "/api/graph"
                 | "/api/a2ui"
+                | "/api/telemetry"
                 | "/api/config"
                 | "/api/structure"
         ) {
@@ -2310,12 +3886,24 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
                 body.as_bytes(),
             );
         }
-        "/api/a2ui/action" => write_http(
+        "/api/a2ui/action" | "/api/loop/start" => write_http(
             &mut stream,
             "405 Method Not Allowed",
             "application/json; charset=utf-8",
             br#"{"error":"method not allowed"}"#,
         ),
+        "/api/telemetry" => {
+            let body = serde_json::to_string(&build_telemetry_payload(&state.cfg))
+                .unwrap_or_else(|_| "{}".to_string());
+            write_http_with_etag(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                head_only,
+                body.as_bytes(),
+            );
+        }
         "/api/catalog" => write_http_with_etag(
             &mut stream,
             "200 OK",
@@ -3208,5 +4796,268 @@ mod tests {
         assert!(parsed.decompile_snippet.contains("return x ^ 0x5a;"));
         assert!(parsed.xrefs.iter().any(|x| x.contains("0x140001010")));
         assert!(parsed.xrefs.iter().any(|x| x == "0x140001000"));
+    }
+
+    #[test]
+    fn get_api_telemetry_returns_exact_mutually_exclusive_counts() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-tel-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let graph_path = tmp.join("graph.json");
+        let state_path = tmp.join("state.json");
+
+        // 1 parent group + 6 leaves:
+        // - leaf_verified: written + passed in full round -> verified
+        // - leaf_rewritten: written + untested in full round -> rewritten
+        // - leaf_decompiled: not written + baseline passed -> decompiled
+        // - leaf_pending: not written + no baseline checks -> pending
+        // - leaf_failed: written + failed in full round -> failed
+        // - leaf_harness: kept.state == "whole" -> harness (excluded from total_targets & %)
+        fs::write(
+            &graph_path,
+            serde_json::to_string(&json!({
+                "available": true,
+                "nodes": [
+                    {"id": "grp", "parent": null, "label": "Group", "in_scope": true},
+                    {"id": "leaf_verified", "parent": "grp", "label": "V", "in_scope": true},
+                    {"id": "leaf_rewritten", "parent": "grp", "label": "R", "in_scope": true},
+                    {"id": "leaf_decompiled", "parent": "grp", "label": "D", "in_scope": true},
+                    {"id": "leaf_pending", "parent": "grp", "label": "P", "in_scope": true},
+                    {"id": "leaf_failed", "parent": "grp", "label": "F", "in_scope": true},
+                    {"id": "leaf_harness", "parent": "grp", "label": "H", "in_scope": true, "kept": {"state": "whole", "reason": "owner"}}
+                ],
+                "checks": [
+                    {"name": "chk_v", "capabilities": ["leaf_verified"], "group": "retained", "baseline": "passed", "tests_total": 1},
+                    {"name": "chk_r", "capabilities": ["leaf_rewritten"], "group": "retained", "baseline": "passed", "tests_total": 1},
+                    {"name": "chk_d", "capabilities": ["leaf_decompiled"], "group": "retained", "baseline": "passed", "tests_total": 1},
+                    {"name": "chk_f", "capabilities": ["leaf_failed"], "group": "retained", "baseline": "passed", "tests_total": 1}
+                ],
+                "rounds": [
+                    {
+                        "id": "r1",
+                        "complete": true,
+                        "partial_rewrite": true,
+                        "status": "regressed",
+                        "checks": {
+                            "chk_v": {"status": "passed"},
+                            "chk_r": {"status": "untested"},
+                            "chk_f": {"status": "failed"}
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .expect("graph");
+
+        fs::write(
+            &state_path,
+            serde_json::to_string(&json!({
+                "schema_version": 1,
+                "run_id": "run-tel",
+                "job": {"id": "job-tel", "status": "running"},
+                "worker_slots": [
+                    {"slot_id": "W1", "state": "running", "target": "leaf_rewritten", "elapsed_s": 1.2}
+                ],
+                "scaler": {
+                    "target_workers": 2,
+                    "max_workers": 6,
+                    "last_decision": {"reason": "Started low at 1 worker — measuring headroom"}
+                },
+                "progress": {
+                    "ledger": {
+                        "writes": {
+                            "step-1": ["leaf_verified", "leaf_rewritten", "leaf_failed"]
+                        },
+                        "operations": []
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("state");
+
+        let cfg = SkyServerConfig {
+            assets_dir,
+            graph_path: Some(graph_path),
+            state_path: Some(state_path),
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_request(stream, &st);
+            }
+        });
+
+        let resp = send_http(addr, "GET /api/telemetry HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let v = resp_json(&resp);
+        assert_eq!(v["source"], "state_file");
+        assert_eq!(v["job_id"], "job-tel");
+        assert_eq!(v["job_status"], "running");
+        assert!(v["pc"].is_object());
+        assert_eq!(v["worker_slots"].as_array().unwrap().len(), 1);
+        assert_eq!(v["scaler"]["max_workers"], 6);
+
+        let c = &v["counts"];
+        let total = c["total_targets"].as_u64().unwrap();
+        let verified = c["verified"].as_u64().unwrap();
+        let rewritten = c["rewritten"].as_u64().unwrap();
+        let decompiled = c["decompiled"].as_u64().unwrap();
+        let pending = c["pending"].as_u64().unwrap();
+        let failed = c["failed"].as_u64().unwrap();
+        let harness = c["harness"].as_u64().unwrap();
+
+        assert_eq!(total, 5);
+        assert_eq!(verified, 1);
+        assert_eq!(rewritten, 1);
+        assert_eq!(decompiled, 1);
+        assert_eq!(pending, 1);
+        assert_eq!(failed, 1);
+        assert_eq!(harness, 1);
+        assert_eq!(verified + rewritten + decompiled + pending + failed, total);
+        assert_eq!(c["pct_verified"], 20);
+        assert_eq!(c["pct_mapped"], 60);
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_loop_start_rejects_missing_binary_and_bad_targets() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-loop-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let real_bin = tmp.join("dummy.exe");
+        fs::write(&real_bin, b"MZ").expect("dummy bin");
+
+        let cfg = SkyServerConfig {
+            assets_dir,
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_request(stream, &st);
+                }
+            }
+        });
+
+        // 1. Missing binary file -> 400
+        let b1 = json!({
+            "binary": tmp.join("does-not-exist.exe").to_string_lossy(),
+            "targets": ["0x140001000"]
+        })
+        .to_string();
+        let r1 = send_http(
+            addr,
+            &format!(
+                "POST /api/loop/start HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b1}",
+                b1.len()
+            ),
+        );
+        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"), "{r1}");
+
+        // 2. Leading '-' target -> 400
+        let b2 = json!({
+            "binary": real_bin.to_string_lossy(),
+            "targets": ["--help"]
+        })
+        .to_string();
+        let r2 = send_http(
+            addr,
+            &format!(
+                "POST /api/loop/start HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b2}",
+                b2.len()
+            ),
+        );
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request"), "{r2}");
+
+        // 3. Empty targets -> 400
+        let b3 = json!({
+            "binary": real_bin.to_string_lossy(),
+            "targets": " , "
+        })
+        .to_string();
+        let r3 = send_http(
+            addr,
+            &format!(
+                "POST /api/loop/start HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b3}",
+                b3.len()
+            ),
+        );
+        assert!(r3.starts_with("HTTP/1.1 400 Bad Request"), "{r3}");
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hud_html_contains_stages_telemetry_bar_and_wizard() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let cfg = SkyServerConfig {
+            assets_dir,
+            title: "HUD Test".into(),
+            project: "HUD Test".into(),
+            ..SkyServerConfig::default()
+        };
+        let state = build_state(&cfg).expect("build_state");
+        for needle in [
+            "body.rex-paused #time, body.rex-idle #time",
+            "id=\"rex-stages\"",
+            "id=\"rex-hud\"",
+            "barWrap.id = 'rex-bar-wrap'",
+            "id=\"rex-new-run-btn\"",
+            "id=\"rex-wizard\"",
+            "/api/telemetry",
+            "/api/loop/start",
+            "1 Map",
+            "2 Target",
+            "3 Decompile",
+            "4 Rewrite",
+            "5 Verify",
+            "6 Deliver",
+            "#76b900",
+            "#467608",
+            "#e6ecff",
+            "#4b5568",
+            "#e6364e",
+            "#7ab6ff",
+            "Parent stars glow red/green to summarize their branch; counts above are exact targets only.",
+            "Starts at 1 worker, watches live CPU / RAM / Disk / GPU / VRAM, scales up on headroom",
+            "Conservative 2",
+            "Balanced 6 (rec)",
+            "Fast 12",
+            "Launch Live Run",
+            "rex-dock-btn",
+        ] {
+            assert!(state.index_html.contains(needle), "HUD HTML missing {needle}");
+        }
+        assert!(!state.index_html.contains("Frozen "));
     }
 }

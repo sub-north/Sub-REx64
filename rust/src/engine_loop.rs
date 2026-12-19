@@ -50,7 +50,31 @@ const DEFAULT_SESSION_DEADLINE_OFFSET_MS: i64 = 24 * 60 * 60 * 1_000;
 const MAX_SNIPPET_LINES: usize = 60;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 
+const SCALER_HISTORY_CAP: usize = 20;
+const STALL_THRESHOLD_MS: i64 = 120_000;
+const ERROR_WINDOW_SIZE: usize = 6;
+const SCALER_MIN_ERROR_SAMPLE: usize = 2;
+const SCALER_SCALE_UP_COOLDOWN_DONE: usize = 1;
+
+// AdaptiveScaler AIMD thresholds (pressure -> scale_down, strict headroom -> scale_up).
+const SCALER_CPU_HIGH_PCT: f64 = 85.0;
+const SCALER_CPU_HEADROOM_PCT: f64 = 70.0;
+const SCALER_RAM_HIGH_PCT: f64 = 82.0;
+const SCALER_RAM_HEADROOM_PCT: f64 = 72.0;
+const SCALER_VRAM_HIGH_PCT: f64 = 85.0;
+const SCALER_VRAM_HEADROOM_PCT: f64 = 72.0;
+const SCALER_GPU_TEMP_HIGH_C: f64 = 83.0;
+const SCALER_GPU_TEMP_HEADROOM_C: f64 = 78.0;
+const SCALER_DISK_LOW_GB: f64 = 10.0;
+const SCALER_DISK_PAUSE_GB: f64 = 3.0;
+const SCALER_DISK_HEADROOM_GB: f64 = 15.0;
+const SCALER_ERROR_RATE_HIGH: f64 = 0.50;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn default_true() -> bool {
+    true
+}
 
 // ---------------------------------------------------------------------------
 // Config & Control
@@ -77,6 +101,8 @@ pub struct LoopConfig {
     pub budget_usd: f64,
     pub require_approval: bool,
     pub profile: Vec<String>,
+    #[serde(default = "default_true")]
+    pub adaptive: bool,
     #[serde(default)]
     pub control: LoopControl,
 }
@@ -92,6 +118,7 @@ impl Default for LoopConfig {
             budget_usd: 10.0,
             require_approval: true,
             profile: vec!["balanced".to_string()],
+            adaptive: true,
             control: LoopControl::default(),
         }
     }
@@ -111,6 +138,467 @@ impl LoopConfig {
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
         write_json_atomic(path, &serde_json::to_value(self)?)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Scaler & Live Telemetry
+// ---------------------------------------------------------------------------
+
+/// Point-in-time host resource snapshot consumed by [`AdaptiveScaler`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ResourceSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_used_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_total_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total_gb: Option<f64>,
+}
+
+impl ResourceSample {
+    pub fn ram_percent(&self) -> Option<f64> {
+        ratio_percent(self.ram_used_gb, self.ram_total_gb)
+    }
+
+    pub fn vram_percent(&self) -> Option<f64> {
+        ratio_percent(self.vram_used_gb, self.vram_total_gb)
+    }
+}
+
+fn ratio_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
+    match (used, total) {
+        (Some(u), Some(t)) if u.is_finite() && t.is_finite() && u >= 0.0 && t > 0.0 => {
+            Some(((u / t) * 100.0).clamp(0.0, 100.0))
+        }
+        _ => None,
+    }
+}
+
+/// Sample host telemetry dynamically via `PcStats::detect_local` serialized to JSON.
+/// Automatically picks up GPU, VRAM, and disk fields whenever present on `PcStats`.
+pub fn sample_from_host() -> ResourceSample {
+    let stats = crate::a2ui::PcStats::detect_local("local");
+    match serde_json::to_value(stats) {
+        Ok(val) => ResourceSample {
+            cpu_percent: val.get("cpu_percent").and_then(Value::as_f64),
+            ram_used_gb: val.get("ram_used_gb").and_then(Value::as_f64),
+            ram_total_gb: val.get("ram_total_gb").and_then(Value::as_f64),
+            disk_free_gb: val.get("disk_free_gb").and_then(Value::as_f64),
+            gpu_percent: val.get("gpu_percent").and_then(Value::as_f64),
+            gpu_temp_c: val.get("gpu_temp_c").and_then(Value::as_f64),
+            vram_used_gb: val.get("vram_used_gb").and_then(Value::as_f64),
+            vram_total_gb: val.get("vram_total_gb").and_then(Value::as_f64),
+        },
+        Err(_) => ResourceSample::default(),
+    }
+}
+
+/// Single recorded decision emitted by [`AdaptiveScaler`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScalerDecision {
+    pub at: String,
+    pub prev_workers: usize,
+    pub next_workers: usize,
+    /// One of `"start"`, `"scale_up"`, `"hold"`, `"scale_down"`, `"pause_guard"`.
+    pub action: String,
+    pub reason: String,
+    pub sample: ResourceSample,
+}
+
+/// Live scaler snapshot persisted in `state.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScalerState {
+    pub adaptive: bool,
+    pub current_workers: usize,
+    pub last_decision: Option<ScalerDecision>,
+    pub history: Vec<ScalerDecision>,
+}
+
+/// Live per-worker slot state persisted in `state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerSlot {
+    pub slot: usize,
+    /// `"idle"` or `"running"`.
+    pub status: String,
+    pub target: Option<String>,
+    pub action: Option<String>,
+    pub started_at: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Live throughput, ETA, and stall telemetry persisted in `state.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ActivityMetrics {
+    pub active_workers: usize,
+    pub target_workers: usize,
+    pub max_workers: usize,
+    pub queued: usize,
+    pub in_flight: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub rate_per_min: f64,
+    pub eta_seconds: Option<u64>,
+    pub last_event_at: Option<String>,
+    pub stalled: bool,
+}
+
+/// AIMD adaptive concurrency controller with hysteresis, thermal/disk guards,
+/// and a rolling error-rate circuit breaker.
+///
+/// Always starts low at `1` worker when `adaptive == true` so it probes host
+/// headroom before scaling up one worker at a time (`+1`) and backing off
+/// multiplicatively (`max(1, cur / 2)`) under pressure.
+#[derive(Debug, Clone)]
+pub struct AdaptiveScaler {
+    adaptive: bool,
+    max_workers: usize,
+    current_workers: usize,
+    completed_since_change: usize,
+    last_decision: Option<ScalerDecision>,
+    history: Vec<ScalerDecision>,
+}
+
+impl AdaptiveScaler {
+    pub fn new(adaptive: bool, max_workers: usize) -> Self {
+        let max_w = max_workers.max(1);
+        let start_workers = if adaptive { 1 } else { max_w };
+        Self {
+            adaptive,
+            max_workers: max_w,
+            current_workers: start_workers,
+            completed_since_change: 0,
+            last_decision: None,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn current_workers(&self) -> usize {
+        self.current_workers
+    }
+
+    pub fn max_workers(&self) -> usize {
+        self.max_workers
+    }
+
+    pub fn is_adaptive(&self) -> bool {
+        self.adaptive
+    }
+
+    pub fn set_max_workers(&mut self, max_workers: usize) {
+        self.max_workers = max_workers.max(1);
+        if !self.adaptive {
+            self.current_workers = self.max_workers;
+        } else if self.current_workers > self.max_workers {
+            self.current_workers = self.max_workers;
+        }
+    }
+
+    pub fn set_adaptive(&mut self, adaptive: bool) {
+        self.adaptive = adaptive;
+        if !adaptive {
+            self.current_workers = self.max_workers;
+        }
+    }
+
+    pub fn record_completion(&mut self) {
+        self.completed_since_change = self.completed_since_change.saturating_add(1);
+    }
+
+    pub fn record_start(&mut self, sample: ResourceSample) -> ScalerDecision {
+        let start = self.current_workers;
+        let reason = if self.adaptive {
+            format!(
+                "starting low at {start} worker (max_workers={}) to probe host headroom",
+                self.max_workers
+            )
+        } else {
+            format!(
+                "adaptive scaling disabled; starting at max_workers={start}"
+            )
+        };
+        let decision = ScalerDecision {
+            at: now_iso_utc(),
+            prev_workers: start,
+            next_workers: start,
+            action: "start".to_string(),
+            reason,
+            sample,
+        };
+        self.push_decision(decision.clone());
+        decision
+    }
+
+    /// Evaluate the latest [`ResourceSample`], queue depth, in-flight count, and
+    /// optional rolling error rate (supplied when `>= 2` targets have completed).
+    pub fn reflect(
+        &mut self,
+        sample: &ResourceSample,
+        queued: usize,
+        in_flight: usize,
+        recent_err_rate: Option<f64>,
+    ) -> ScalerDecision {
+        let prev = self.current_workers;
+
+        if !self.adaptive {
+            let next = self.max_workers;
+            self.current_workers = next;
+            let action = if next == prev {
+                "hold"
+            } else if next > prev {
+                "scale_up"
+            } else {
+                "scale_down"
+            };
+            let decision = ScalerDecision {
+                at: now_iso_utc(),
+                prev_workers: prev,
+                next_workers: next,
+                action: action.to_string(),
+                reason: format!("adaptive scaling disabled; pinned at {next} worker(s)"),
+                sample: sample.clone(),
+            };
+            self.push_decision(decision.clone());
+            return decision;
+        }
+
+        // 1. Critical disk pause guard (< 3 GB free).
+        if let Some(disk_free) = sample.disk_free_gb
+            && disk_free.is_finite()
+            && disk_free < SCALER_DISK_PAUSE_GB
+        {
+            self.current_workers = 0;
+            self.completed_since_change = 0;
+            let decision = ScalerDecision {
+                at: now_iso_utc(),
+                prev_workers: prev,
+                next_workers: 0,
+                action: "pause_guard".to_string(),
+                reason: format!(
+                    "disk critically low ({disk_free:.1} GB free < {SCALER_DISK_PAUSE_GB:.1} GB guard); pausing"
+                ),
+                sample: sample.clone(),
+            };
+            self.push_decision(decision.clone());
+            return decision;
+        }
+
+        // 2. Pressure checks -> multiplicative decrease (`max(1, cur / 2)`).
+        let mut pressures = Vec::new();
+        if let Some(cpu) = sample.cpu_percent
+            && cpu.is_finite()
+            && cpu > SCALER_CPU_HIGH_PCT
+        {
+            pressures.push(format!("CPU {cpu:.1}% > {SCALER_CPU_HIGH_PCT:.0}%"));
+        }
+        if let Some(ram_pct) = sample.ram_percent()
+            && ram_pct > SCALER_RAM_HIGH_PCT
+        {
+            pressures.push(format!("RAM {ram_pct:.1}% > {SCALER_RAM_HIGH_PCT:.0}%"));
+        }
+        if let Some(vram_pct) = sample.vram_percent()
+            && vram_pct > SCALER_VRAM_HIGH_PCT
+        {
+            pressures.push(format!("VRAM {vram_pct:.1}% > {SCALER_VRAM_HIGH_PCT:.0}%"));
+        }
+        if let Some(gpu_temp) = sample.gpu_temp_c
+            && gpu_temp.is_finite()
+            && gpu_temp > SCALER_GPU_TEMP_HIGH_C
+        {
+            pressures.push(format!(
+                "GPU temp {gpu_temp:.0}C > {SCALER_GPU_TEMP_HIGH_C:.0}C"
+            ));
+        }
+        if let Some(disk_free) = sample.disk_free_gb
+            && disk_free.is_finite()
+            && disk_free < SCALER_DISK_LOW_GB
+        {
+            pressures.push(format!(
+                "disk free {disk_free:.1} GB < {SCALER_DISK_LOW_GB:.0} GB"
+            ));
+        }
+        if let Some(err_rate) = recent_err_rate
+            && err_rate.is_finite()
+            && err_rate > SCALER_ERROR_RATE_HIGH
+        {
+            pressures.push(format!(
+                "error rate {:.0}% > {:.0}%",
+                err_rate * 100.0,
+                SCALER_ERROR_RATE_HIGH * 100.0
+            ));
+        }
+
+        if !pressures.is_empty() {
+            let next = (prev / 2).max(1).min(self.max_workers);
+            let reason_detail = pressures.join(", ");
+            let (action, reason) = if next < prev {
+                self.completed_since_change = 0;
+                (
+                    "scale_down",
+                    format!("scaling down {prev}->{next}: {reason_detail}"),
+                )
+            } else {
+                (
+                    "hold",
+                    format!("holding at {next} worker(s) under pressure: {reason_detail}"),
+                )
+            };
+            self.current_workers = next;
+            let decision = ScalerDecision {
+                at: now_iso_utc(),
+                prev_workers: prev,
+                next_workers: next,
+                action: action.to_string(),
+                reason,
+                sample: sample.clone(),
+            };
+            self.push_decision(decision.clone());
+            return decision;
+        }
+
+        // 3. Recover cleanly from a prior pause_guard if disk is no longer critical.
+        if prev == 0 {
+            let next = 1.min(self.max_workers);
+            self.current_workers = next;
+            self.completed_since_change = 0;
+            let decision = ScalerDecision {
+                at: now_iso_utc(),
+                prev_workers: 0,
+                next_workers: next,
+                action: "scale_up".to_string(),
+                reason: format!("pressure cleared; resuming at {next} worker(s)"),
+                sample: sample.clone(),
+            };
+            self.push_decision(decision.clone());
+            return decision;
+        }
+
+        // 4. Strict headroom checks -> additive increase (`+1`).
+        let mut blockers = Vec::new();
+        if let Some(cpu) = sample.cpu_percent
+            && cpu.is_finite()
+            && cpu >= SCALER_CPU_HEADROOM_PCT
+        {
+            blockers.push(format!(
+                "CPU {cpu:.1}% >= {SCALER_CPU_HEADROOM_PCT:.0}% headroom"
+            ));
+        }
+        if let Some(ram_pct) = sample.ram_percent()
+            && ram_pct >= SCALER_RAM_HEADROOM_PCT
+        {
+            blockers.push(format!(
+                "RAM {ram_pct:.1}% >= {SCALER_RAM_HEADROOM_PCT:.0}% headroom"
+            ));
+        }
+        if let Some(vram_pct) = sample.vram_percent()
+            && vram_pct >= SCALER_VRAM_HEADROOM_PCT
+        {
+            blockers.push(format!(
+                "VRAM {vram_pct:.1}% >= {SCALER_VRAM_HEADROOM_PCT:.0}% headroom"
+            ));
+        }
+        if let Some(gpu_temp) = sample.gpu_temp_c
+            && gpu_temp.is_finite()
+            && gpu_temp >= SCALER_GPU_TEMP_HEADROOM_C
+        {
+            blockers.push(format!(
+                "GPU temp {gpu_temp:.0}C >= {SCALER_GPU_TEMP_HEADROOM_C:.0}C headroom"
+            ));
+        }
+        if let Some(disk_free) = sample.disk_free_gb
+            && disk_free.is_finite()
+            && disk_free < SCALER_DISK_HEADROOM_GB
+        {
+            blockers.push(format!(
+                "disk free {disk_free:.1} GB < {SCALER_DISK_HEADROOM_GB:.0} GB headroom"
+            ));
+        }
+
+        let (action, next, reason) = if prev >= self.max_workers {
+            (
+                "hold",
+                self.max_workers,
+                format!("holding at max_workers={} (in_flight={in_flight}, queued={queued})", self.max_workers),
+            )
+        } else if queued <= prev {
+            (
+                "hold",
+                prev,
+                format!("holding at {prev} worker(s): queued targets ({queued}) <= current workers ({prev})"),
+            )
+        } else if self.completed_since_change < SCALER_SCALE_UP_COOLDOWN_DONE {
+            (
+                "hold",
+                prev,
+                format!(
+                    "holding at {prev} worker(s): cooldown awaiting >= {SCALER_SCALE_UP_COOLDOWN_DONE} completed target"
+                ),
+            )
+        } else if !blockers.is_empty() {
+            (
+                "hold",
+                prev,
+                format!("holding at {prev} worker(s): {}", blockers.join(", ")),
+            )
+        } else {
+            let bumped = (prev + 1).min(self.max_workers);
+            self.completed_since_change = 0;
+            (
+                "scale_up",
+                bumped,
+                format!(
+                    "scaling up {prev}->{bumped}: headroom OK (queued={queued}, in_flight={in_flight})"
+                ),
+            )
+        };
+
+        self.current_workers = next;
+        let decision = ScalerDecision {
+            at: now_iso_utc(),
+            prev_workers: prev,
+            next_workers: next,
+            action: action.to_string(),
+            reason,
+            sample: sample.clone(),
+        };
+        self.push_decision(decision.clone());
+        decision
+    }
+
+    pub fn to_state(&self) -> ScalerState {
+        ScalerState {
+            adaptive: self.adaptive,
+            current_workers: self.current_workers,
+            last_decision: self.last_decision.clone(),
+            history: self.history.clone(),
+        }
+    }
+
+    fn push_decision(&mut self, decision: ScalerDecision) {
+        self.last_decision = Some(decision.clone());
+        self.history.push(decision);
+        if self.history.len() > SCALER_HISTORY_CAP {
+            let excess = self.history.len() - SCALER_HISTORY_CAP;
+            self.history.drain(0..excess);
+        }
+    }
+}
+
+fn rolling_error_rate(recent_outcomes: &[bool]) -> Option<f64> {
+    if recent_outcomes.len() < SCALER_MIN_ERROR_SAMPLE {
+        return None;
+    }
+    let failures = recent_outcomes.iter().filter(|&&ok| !ok).count();
+    Some(failures as f64 / recent_outcomes.len() as f64)
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +699,12 @@ pub struct LoopState {
     pub zword_summary: ZwordSummary,
     pub card_count: usize,
     pub session_revision: u64,
+    #[serde(default)]
+    pub worker_slots: Vec<WorkerSlot>,
+    #[serde(default)]
+    pub activity: ActivityMetrics,
+    #[serde(default)]
+    pub scaler: ScalerState,
 }
 
 impl LoopState {
@@ -241,6 +735,7 @@ impl LoopState {
                 error: None,
             });
         }
+        let queued = targets.len();
         Self {
             run_id,
             title,
@@ -262,7 +757,58 @@ impl LoopState {
             },
             card_count: 0,
             session_revision: 0,
+            worker_slots: Vec::new(),
+            activity: ActivityMetrics {
+                queued,
+                ..ActivityMetrics::default()
+            },
+            scaler: ScalerState::default(),
         }
+    }
+
+    pub fn refresh_activity(
+        &mut self,
+        active_workers: usize,
+        target_workers: usize,
+        max_workers: usize,
+        queued: usize,
+        in_flight: usize,
+        run_elapsed_secs: f64,
+        last_progress_epoch_ms: i64,
+    ) {
+        let done = self.completed_count();
+        let failed = self.failed_count();
+        let rate_per_min = if run_elapsed_secs > 0.05 && done > 0 {
+            ((done as f64 / run_elapsed_secs) * 60.0 * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let remaining = queued.saturating_add(in_flight);
+        let eta_seconds = if remaining == 0 {
+            Some(0)
+        } else if rate_per_min > 0.0 {
+            Some(((remaining as f64 / (rate_per_min / 60.0)).ceil()) as u64)
+        } else {
+            None
+        };
+        let stalled = self.status == LoopStatus::Running
+            && in_flight > 0
+            && now_epoch_ms().saturating_sub(last_progress_epoch_ms) >= STALL_THRESHOLD_MS;
+        let last_event_at = self.events.last().map(|e| e.time.clone());
+
+        self.activity = ActivityMetrics {
+            active_workers,
+            target_workers,
+            max_workers,
+            queued,
+            in_flight,
+            done,
+            failed,
+            rate_per_min,
+            eta_seconds,
+            last_event_at,
+            stalled,
+        };
     }
 
     pub fn passed_count(&self) -> usize {
@@ -609,7 +1155,10 @@ impl LoopState {
                 "loops": {"repair": 0, "optimization": 0, "performance": 0},
                 "terminal": terminal,
                 "paused": paused,
-            }
+            },
+            "worker_slots": self.worker_slots,
+            "activity": self.activity,
+            "scaler": self.scaler,
         })
     }
 
@@ -905,13 +1454,132 @@ pub struct LoopOptions {
     pub budget_usd: Option<f64>,
 }
 
+/// Public options for running the autonomous Zword loop (CLI or background server thread).
+#[derive(Debug, Clone)]
+pub struct RunLoopOptions {
+    pub binary: PathBuf,
+    pub targets: Vec<String>,
+    pub out_dir: PathBuf,
+    pub title: String,
+    pub store_dir: Option<PathBuf>,
+    pub zword_bin: Option<PathBuf>,
+    pub max_scan: Option<usize>,
+    pub budget_usd: Option<f64>,
+    pub adaptive: bool,
+}
+
+impl Default for RunLoopOptions {
+    fn default() -> Self {
+        Self {
+            binary: PathBuf::new(),
+            targets: Vec::new(),
+            out_dir: PathBuf::new(),
+            title: "Sub-REx64".to_string(),
+            store_dir: None,
+            zword_bin: None,
+            max_scan: None,
+            budget_usd: None,
+            adaptive: true,
+        }
+    }
+}
+
+/// Run the real Zword-backed autonomous loop using [`RunLoopOptions`].
+pub fn run_loop(opts: &RunLoopOptions) -> Result<LoopState> {
+    fs::create_dir_all(&opts.out_dir)
+        .with_context(|| format!("failed to create out-dir {}", opts.out_dir.display()))?;
+    let config_path = opts.out_dir.join(CONFIG_FILE);
+    let mut cfg = LoopConfig::load_or_default(&config_path)?;
+    cfg.adaptive = opts.adaptive;
+    if let Some(n) = opts.max_scan {
+        cfg.max_scan = n.max(1);
+    }
+    if let Some(b) = opts.budget_usd
+        && b.is_finite()
+        && b >= 0.0
+    {
+        cfg.budget_usd = b;
+    }
+    cfg.save_atomic(&config_path)?;
+
+    let mut runner = ZwordTargetRunner::from_options(
+        opts.zword_bin.as_deref(),
+        opts.store_dir.as_deref(),
+        false,
+    );
+    if let Ok(insp) = runner.engine().inspect(&opts.binary) {
+        let exports: Vec<String> = insp
+            .exports
+            .into_iter()
+            .filter_map(|e| e.name)
+            .take(64)
+            .collect();
+        if !exports.is_empty() {
+            runner = runner.with_exports(exports);
+        }
+    }
+
+    let loop_opts = LoopOptions {
+        binary: opts.binary.clone(),
+        targets: opts.targets.clone(),
+        out_dir: opts.out_dir.clone(),
+        title: opts.title.clone(),
+        max_scan: opts.max_scan,
+        budget_usd: opts.budget_usd,
+    };
+    run_loop_with_runner(&loop_opts, &runner)
+}
+
+/// Background-thread wrapper around [`run_loop`] usable from `sky_server` `/api/loop/start`.
+pub fn run_loop_background(opts: RunLoopOptions) -> Result<()> {
+    let _ = run_loop(&opts)?;
+    Ok(())
+}
+
+type SlotTracker = Option<(usize, String, Instant, String)>;
+
+fn build_worker_slots(slot_trackers: &[SlotTracker], desired_slots: usize) -> Vec<WorkerSlot> {
+    let count = slot_trackers.len().max(desired_slots);
+    let mut slots = Vec::with_capacity(count);
+    for slot in 0..count {
+        match slot_trackers.get(slot).and_then(Option::as_ref) {
+            Some((_idx, target, started, started_at)) => slots.push(WorkerSlot {
+                slot,
+                status: "running".to_string(),
+                target: Some(target.clone()),
+                action: Some("decompile".to_string()),
+                started_at: Some(started_at.clone()),
+                elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            }),
+            None => slots.push(WorkerSlot {
+                slot,
+                status: "idle".to_string(),
+                target: None,
+                action: None,
+                started_at: None,
+                elapsed_ms: 0,
+            }),
+        }
+    }
+    slots
+}
+
 /// Run the autonomous loop under `ProcessLock`, `SubBerry` admission gating,
+/// start-low-and-reflect [`AdaptiveScaler`], live worker-slot / activity telemetry,
 /// bounded `std::thread::scope` concurrency, automatic `AutoFA` card recording
 /// on failure, external `control.pause` / `control.cancel` checks, and atomic
-/// live file updates after every single completed target.
+/// live file updates after every single dispatch and completion.
 pub fn run_loop_with_runner(
     opts: &LoopOptions,
     runner: &(dyn TargetRunner + Sync),
+) -> Result<LoopState> {
+    run_loop_with_runner_and_sampler(opts, runner, &sample_from_host)
+}
+
+fn run_loop_with_runner_and_sampler(
+    opts: &LoopOptions,
+    runner: &(dyn TargetRunner + Sync),
+    sampler: &dyn Fn() -> ResourceSample,
 ) -> Result<LoopState> {
     fs::create_dir_all(&opts.out_dir)
         .with_context(|| format!("failed to create out-dir {}", opts.out_dir.display()))?;
@@ -963,21 +1631,41 @@ pub fn run_loop_with_runner(
             .map(|c| c.len())
             .unwrap_or(0);
     }
+
+    let run_started = Instant::now();
+    let mut last_progress_epoch_ms = now_epoch_ms();
+    let mut scaler = AdaptiveScaler::new(cfg.adaptive, cfg.max_scan.max(1));
+    scaler.record_start(sampler());
+    let mut slot_trackers: Vec<SlotTracker> = Vec::new();
+    let mut recent_outcomes: Vec<bool> = Vec::new();
+
     state.status = LoopStatus::Running;
     state.session_revision = session.revision;
+    state.scaler = scaler.to_state();
+    state.worker_slots = build_worker_slots(&slot_trackers, scaler.current_workers());
+    state.refresh_activity(
+        0,
+        scaler.current_workers(),
+        scaler.max_workers(),
+        state.targets.len(),
+        0,
+        run_started.elapsed().as_secs_f64(),
+        last_progress_epoch_ms,
+    );
     state.push_event(
         "discover",
         "done",
         "start",
         format!(
-            "Started loop with {} target(s) (max_scan={})",
+            "Started loop with {} target(s) (start_workers={}, max_scan={}, adaptive={})",
             state.targets.len(),
-            cfg.max_scan.max(1)
+            scaler.current_workers(),
+            scaler.max_workers(),
+            scaler.is_adaptive()
         ),
     );
     state.write_all_artifacts(&opts.out_dir)?;
 
-    let mut max_scan = cfg.max_scan.max(1);
     let mut stopped_status: Option<LoopStatus> = None;
 
     thread::scope(|scope| -> Result<()> {
@@ -994,11 +1682,81 @@ pub fn run_loop_with_runner(
         let total = state.targets.len();
 
         loop {
-            while stopped_status.is_none() && in_flight < max_scan && next_idx < total {
-                // Re-read config.json before starting every single target so external
-                // pause / cancel / limit updates take effect cleanly between targets.
-                let live_cfg = LoopConfig::load_or_default(&config_path).unwrap_or_else(|_| cfg.clone());
-                max_scan = live_cfg.max_scan.max(1);
+            if stopped_status.is_none() && next_idx < total {
+                // Re-read config.json before each wave so external pause / cancel / limit /
+                // adaptive updates take effect cleanly between waves.
+                let live_cfg =
+                    LoopConfig::load_or_default(&config_path).unwrap_or_else(|_| cfg.clone());
+                scaler.set_adaptive(live_cfg.adaptive);
+                scaler.set_max_workers(live_cfg.max_scan.max(1));
+
+                if live_cfg.control.cancel {
+                    stopped_status = Some(LoopStatus::Cancelled);
+                    state.push_event(
+                        "rewrite",
+                        "cancelled",
+                        "cancel",
+                        "External control.cancel observed; stopping before next target",
+                    );
+                } else if live_cfg.control.pause {
+                    stopped_status = Some(LoopStatus::Paused);
+                    state.pause_note = Some("Paused via config.json control.pause".to_string());
+                    state.push_event(
+                        "rewrite",
+                        "paused",
+                        "pause",
+                        "External control.pause observed; pausing before next target",
+                    );
+                } else {
+                    let queued = total.saturating_sub(next_idx);
+                    let err_rate = rolling_error_rate(&recent_outcomes);
+                    let decision = scaler.reflect(&sampler(), queued, in_flight, err_rate);
+                    state.scaler = scaler.to_state();
+
+                    if decision.action == "pause_guard" {
+                        stopped_status = Some(LoopStatus::Paused);
+                        state.pause_note = Some(decision.reason.clone());
+                        state.push_event(
+                            "rewrite",
+                            "paused",
+                            "pause_guard",
+                            decision.reason.clone(),
+                        );
+                    } else if decision.action == "scale_up" || decision.action == "scale_down" {
+                        state.push_event(
+                            "rewrite",
+                            "running",
+                            &decision.action,
+                            decision.reason.clone(),
+                        );
+                    }
+
+                    let active_workers = slot_trackers.iter().filter(|s| s.is_some()).count();
+                    state.worker_slots = build_worker_slots(
+                        &slot_trackers,
+                        scaler.current_workers().max(in_flight),
+                    );
+                    state.refresh_activity(
+                        active_workers,
+                        scaler.current_workers(),
+                        scaler.max_workers(),
+                        queued,
+                        in_flight,
+                        run_started.elapsed().as_secs_f64(),
+                        last_progress_epoch_ms,
+                    );
+                    state.write_all_artifacts(&opts.out_dir)?;
+                }
+            }
+
+            while stopped_status.is_none()
+                && in_flight < scaler.current_workers()
+                && next_idx < total
+            {
+                let live_cfg =
+                    LoopConfig::load_or_default(&config_path).unwrap_or_else(|_| cfg.clone());
+                scaler.set_adaptive(live_cfg.adaptive);
+                scaler.set_max_workers(live_cfg.max_scan.max(1));
                 if live_cfg.control.cancel {
                     stopped_status = Some(LoopStatus::Cancelled);
                     state.push_event(
@@ -1020,7 +1778,7 @@ pub fn run_loop_with_runner(
                     );
                     break;
                 }
-                if in_flight >= max_scan {
+                if in_flight >= scaler.current_workers() {
                     break;
                 }
 
@@ -1044,14 +1802,42 @@ pub fn run_loop_with_runner(
                     .map_err(|e| anyhow!("SubBerry confirm_dispatch failed for '{target_name}': {e}"))?;
                 persist_session_journal(&events_path, &session)?;
 
+                let slot_idx = if let Some(pos) = slot_trackers.iter().position(Option::is_none) {
+                    pos
+                } else {
+                    slot_trackers.push(None);
+                    slot_trackers.len() - 1
+                };
+                slot_trackers[slot_idx] =
+                    Some((idx, target_name.clone(), Instant::now(), now_iso_utc()));
+                in_flight += 1;
+
                 state.targets[idx].status = TargetStatus::Running;
                 state.targets[idx].call_id = Some(receipt.call_id.clone());
                 state.session_revision = session.revision;
+                state.scaler = scaler.to_state();
+                let active_workers = slot_trackers.iter().filter(|s| s.is_some()).count();
+                state.worker_slots = build_worker_slots(
+                    &slot_trackers,
+                    scaler.current_workers().max(in_flight),
+                );
+                state.refresh_activity(
+                    active_workers,
+                    scaler.current_workers(),
+                    scaler.max_workers(),
+                    total.saturating_sub(next_idx),
+                    in_flight,
+                    run_started.elapsed().as_secs_f64(),
+                    last_progress_epoch_ms,
+                );
                 state.push_event(
                     "rewrite",
                     "running",
                     "dispatch",
-                    format!("Dispatched target '{target_name}' (call {})", receipt.call_id),
+                    format!(
+                        "Dispatched target '{target_name}' on slot {slot_idx} (call {})",
+                        receipt.call_id
+                    ),
                 );
                 state.write_all_artifacts(&opts.out_dir)?;
 
@@ -1064,7 +1850,6 @@ pub fn run_loop_with_runner(
                     let dur_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     let _ = tx_c.send((idx, call_id, target_name, dur_ms, res));
                 });
-                in_flight += 1;
             }
 
             if in_flight == 0 {
@@ -1075,12 +1860,21 @@ pub fn run_loop_with_runner(
                 .recv()
                 .map_err(|e| anyhow!("worker result channel closed unexpectedly: {e}"))?;
             in_flight -= 1;
+            if let Some(pos) = slot_trackers
+                .iter()
+                .position(|entry| matches!(entry, Some((i, _, _, _)) if *i == idx))
+            {
+                slot_trackers[pos] = None;
+            }
 
             let now_ms = subberry::now_epoch_ms();
+            last_progress_epoch_ms = now_epoch_ms();
+            scaler.record_completion();
             state.targets[idx].duration_ms = dur_ms;
 
             match outcome {
                 Ok(out) => {
+                    recent_outcomes.push(true);
                     session
                         .settle_call(
                             &call_id,
@@ -1115,6 +1909,7 @@ pub fn run_loop_with_runner(
                     );
                 }
                 Err(err_msg) => {
+                    recent_outcomes.push(false);
                     let _ = session
                         .record_dispatch_error(&call_id, err_msg.clone(), now_ms)
                         .map_err(|e| {
@@ -1133,11 +1928,28 @@ pub fn run_loop_with_runner(
                     );
                 }
             }
+            if recent_outcomes.len() > ERROR_WINDOW_SIZE {
+                let excess = recent_outcomes.len() - ERROR_WINDOW_SIZE;
+                recent_outcomes.drain(0..excess);
+            }
 
             // Persist durable SubBerry journal + all live dashboard files atomically after
             // every single completed target.
             persist_session_journal(&events_path, &session)?;
             state.session_revision = session.revision;
+            state.scaler = scaler.to_state();
+            let active_workers = slot_trackers.iter().filter(|s| s.is_some()).count();
+            state.worker_slots =
+                build_worker_slots(&slot_trackers, scaler.current_workers().max(in_flight));
+            state.refresh_activity(
+                active_workers,
+                scaler.current_workers(),
+                scaler.max_workers(),
+                total.saturating_sub(next_idx),
+                in_flight,
+                run_started.elapsed().as_secs_f64(),
+                last_progress_epoch_ms,
+            );
             state.write_all_artifacts(&opts.out_dir)?;
         }
 
@@ -1156,6 +1968,22 @@ pub fn run_loop_with_runner(
         }
     };
     state.session_revision = session.revision;
+    state.scaler = scaler.to_state();
+    state.worker_slots = build_worker_slots(&slot_trackers, scaler.current_workers());
+    let queued_final = state
+        .targets
+        .iter()
+        .filter(|t| t.status == TargetStatus::Pending)
+        .count();
+    state.refresh_activity(
+        0,
+        scaler.current_workers(),
+        scaler.max_workers(),
+        queued_final,
+        0,
+        run_started.elapsed().as_secs_f64(),
+        last_progress_epoch_ms,
+    );
     let final_stage = match state.status {
         LoopStatus::Paused | LoopStatus::Cancelled => "rewrite",
         _ => "deliver",
@@ -1355,6 +2183,9 @@ pub fn handle_chat_command_with_runner(
                 "require_approval" => {
                     cfg.require_approval = parse_bool_str(&key, &raw_val)?;
                 }
+                "adaptive" => {
+                    cfg.adaptive = parse_bool_str(&key, &raw_val)?;
+                }
                 "profile" => {
                     let items: Vec<String> = raw_val
                         .split(',')
@@ -1528,7 +2359,7 @@ pub fn run_chat_cli(args: &[String]) -> Result<()> {
 pub fn run_loop_cli(args: &[String]) -> Result<String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return Ok(
-            "usage: sub-nano-rust run-loop --binary <PE> --targets <fn1,fn2,...> --out-dir <dir> [--store <dir>] [--zword <exe>] [--max-scan N] [--budget-usd F] [--title NAME]"
+            "usage: sub-nano-rust run-loop --binary <PE> --targets <fn1,fn2,...> --out-dir <dir> [--store <dir>] [--zword <exe>] [--max-scan N] [--adaptive [true|false]] [--no-adaptive] [--budget-usd F] [--title NAME]"
                 .to_string(),
         );
     }
@@ -1554,6 +2385,7 @@ pub fn run_loop_cli(args: &[String]) -> Result<String> {
         Some(raw) => Some(parse_usize_pos("--max-scan", &raw)?),
         None => None,
     };
+    let adaptive = parse_adaptive_cli_flag(args)?;
     let budget_usd = match cli_value_arg(args, "--budget-usd") {
         Some(raw) => {
             let v: f64 = raw
@@ -1572,29 +2404,18 @@ pub fn run_loop_cli(args: &[String]) -> Result<String> {
             .to_string()
     });
 
-    let mut runner =
-        ZwordTargetRunner::from_options(zword_bin.as_deref(), store_dir.as_deref(), false);
-    if let Ok(insp) = runner.engine().inspect(&binary) {
-        let exports: Vec<String> = insp
-            .exports
-            .into_iter()
-            .filter_map(|e| e.name)
-            .take(64)
-            .collect();
-        if !exports.is_empty() {
-            runner = runner.with_exports(exports);
-        }
-    }
-
-    let opts = LoopOptions {
+    let opts = RunLoopOptions {
         binary,
         targets,
         out_dir,
         title,
+        store_dir,
+        zword_bin,
         max_scan,
         budget_usd,
+        adaptive,
     };
-    let state = run_loop_with_runner(&opts, &runner)?;
+    let state = run_loop(&opts)?;
     Ok(serde_json::to_string_pretty(&json!({
         "run_id": state.run_id,
         "status": state.status.as_str(),
@@ -1603,6 +2424,9 @@ pub fn run_loop_cli(args: &[String]) -> Result<String> {
         "failed": state.failed_count(),
         "autofa_cards": state.card_count,
         "session_revision": state.session_revision,
+        "adaptive": state.scaler.adaptive,
+        "final_workers": state.scaler.current_workers,
+        "scaler_decisions": state.scaler.history.len(),
         "out_dir": opts.out_dir.to_string_lossy(),
     }))?)
 }
@@ -1621,6 +2445,26 @@ fn cli_value_arg(args: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_adaptive_cli_flag(args: &[String]) -> Result<bool> {
+    if args.iter().any(|a| a == "--no-adaptive") {
+        return Ok(false);
+    }
+    for i in 0..args.len() {
+        if args[i] == "--adaptive" {
+            if let Some(next) = args.get(i + 1)
+                && !next.starts_with('-')
+            {
+                return parse_bool_str("--adaptive", next);
+            }
+            return Ok(true);
+        }
+        if let Some(rest) = args[i].strip_prefix("--adaptive=") {
+            return parse_bool_str("--adaptive", rest);
+        }
+    }
+    Ok(true)
 }
 
 fn parse_usize_pos(name: &str, raw: &str) -> Result<usize> {
@@ -2017,6 +2861,209 @@ mod tests {
 
         let bye = handle_chat_command_with_runner(&mut ctx, "quit", &runner).expect("quit");
         assert!(bye.exit);
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn adaptive_scaler_starts_low_scales_up_on_headroom_and_backs_off_on_pressure() {
+        let clean = ResourceSample {
+            cpu_percent: Some(25.0),
+            ram_used_gb: Some(6.0),
+            ram_total_gb: Some(16.0), // 37.5%
+            disk_free_gb: Some(80.0),
+            gpu_percent: Some(15.0),
+            gpu_temp_c: Some(54.0),
+            vram_used_gb: Some(2.0),
+            vram_total_gb: Some(8.0), // 25%
+        };
+
+        let mut scaler = AdaptiveScaler::new(true, 4);
+        assert_eq!(scaler.current_workers(), 1);
+        let start = scaler.record_start(clean.clone());
+        assert_eq!(start.action, "start");
+        assert_eq!(start.prev_workers, 1);
+        assert_eq!(start.next_workers, 1);
+
+        // Cooldown gate: before any completed target, hold at 1.
+        let hold_cd = scaler.reflect(&clean, 6, 0, None);
+        assert_eq!(hold_cd.action, "hold");
+        assert_eq!(hold_cd.next_workers, 1);
+
+        // Clean headroom + 1 completion + queued > cur => scale up 1 -> 2 -> 3.
+        scaler.record_completion();
+        let up1 = scaler.reflect(&clean, 5, 0, Some(0.0));
+        assert_eq!(up1.action, "scale_up");
+        assert_eq!(up1.prev_workers, 1);
+        assert_eq!(up1.next_workers, 2);
+
+        scaler.record_completion();
+        let up2 = scaler.reflect(&clean, 4, 0, Some(0.0));
+        assert_eq!(up2.action, "scale_up");
+        assert_eq!(up2.prev_workers, 2);
+        assert_eq!(up2.next_workers, 3);
+
+        // High RAM => scale down 3 -> 1.
+        let high_ram = ResourceSample {
+            ram_used_gb: Some(14.5), // 90.6%
+            ..clean.clone()
+        };
+        let dn_ram = scaler.reflect(&high_ram, 4, 1, Some(0.0));
+        assert_eq!(dn_ram.action, "scale_down");
+        assert_eq!(dn_ram.next_workers, 1);
+        assert!(dn_ram.reason.contains("RAM"));
+
+        // Re-climb to 3 to verify remaining back-off triggers individually.
+        scaler.record_completion();
+        assert_eq!(scaler.reflect(&clean, 4, 0, Some(0.0)).next_workers, 2);
+        scaler.record_completion();
+        assert_eq!(scaler.reflect(&clean, 4, 0, Some(0.0)).next_workers, 3);
+
+        // High CPU => scale down.
+        let high_cpu = ResourceSample {
+            cpu_percent: Some(92.0),
+            ..clean.clone()
+        };
+        let dn_cpu = scaler.reflect(&high_cpu, 4, 1, Some(0.0));
+        assert_eq!(dn_cpu.action, "scale_down");
+        assert!(dn_cpu.reason.contains("CPU"));
+
+        scaler.record_completion();
+        assert_eq!(scaler.reflect(&clean, 4, 0, Some(0.0)).next_workers, 2);
+
+        // High GPU temperature => scale down.
+        let hot_gpu = ResourceSample {
+            gpu_temp_c: Some(86.0),
+            ..clean.clone()
+        };
+        let dn_gpu = scaler.reflect(&hot_gpu, 4, 1, Some(0.0));
+        assert_eq!(dn_gpu.action, "scale_down");
+        assert!(dn_gpu.reason.contains("GPU temp"));
+
+        scaler.record_completion();
+        assert_eq!(scaler.reflect(&clean, 4, 0, Some(0.0)).next_workers, 2);
+
+        // Low disk (< 10 GB) => scale down.
+        let low_disk = ResourceSample {
+            disk_free_gb: Some(7.5),
+            ..clean.clone()
+        };
+        let dn_disk = scaler.reflect(&low_disk, 4, 1, Some(0.0));
+        assert_eq!(dn_disk.action, "scale_down");
+        assert!(dn_disk.reason.contains("disk"));
+
+        scaler.record_completion();
+        assert_eq!(scaler.reflect(&clean, 4, 0, Some(0.0)).next_workers, 2);
+
+        // High recent error rate (> 50%) => scale down.
+        let dn_err = scaler.reflect(&clean, 4, 1, Some(0.75));
+        assert_eq!(dn_err.action, "scale_down");
+        assert!(dn_err.reason.contains("error rate"));
+
+        // Critical disk (< 3 GB) => pause_guard.
+        let critical_disk = ResourceSample {
+            disk_free_gb: Some(2.0),
+            ..clean
+        };
+        let guard = scaler.reflect(&critical_disk, 4, 0, Some(0.0));
+        assert_eq!(guard.action, "pause_guard");
+        assert_eq!(guard.next_workers, 0);
+        assert!(guard.reason.contains("disk"));
+    }
+
+    #[test]
+    fn loop_writes_worker_slots_activity_and_scaler_history() {
+        let out_dir = temp_dir("engine-loop-telemetry");
+        let fake_bin = out_dir.join("target.dll");
+        fs::write(&fake_bin, b"MZfake").expect("write fake bin");
+
+        let target_names = vec!["fn1", "fn2", "fn3", "fn4", "fn5"];
+        let mut results = BTreeMap::new();
+        for name in &target_names {
+            results.insert(
+                (*name).to_string(),
+                Ok(TargetOutput {
+                    target: (*name).to_string(),
+                    binary_name: "target.dll".to_string(),
+                    function_name: Some((*name).to_string()),
+                    address: Some("0x180001000".to_string()),
+                    summary: format!("{name}: ok"),
+                    exports: vec![(*name).to_string()],
+                    decompile_snippet: format!("void {name}() {{}}"),
+                    xrefs: vec![],
+                }),
+            );
+        }
+        let runner = FakeRunner { results };
+        let clean_sample = || ResourceSample {
+            cpu_percent: Some(20.0),
+            ram_used_gb: Some(4.0),
+            ram_total_gb: Some(16.0),
+            disk_free_gb: Some(100.0),
+            gpu_percent: Some(10.0),
+            gpu_temp_c: Some(50.0),
+            vram_used_gb: Some(1.0),
+            vram_total_gb: Some(8.0),
+        };
+
+        let opts = LoopOptions {
+            binary: fake_bin,
+            targets: target_names.into_iter().map(str::to_string).collect(),
+            out_dir: out_dir.clone(),
+            title: "TelemetryTest".to_string(),
+            max_scan: Some(3),
+            budget_usd: Some(5.0),
+        };
+        let state = run_loop_with_runner_and_sampler(&opts, &runner, &clean_sample)
+            .expect("run loop with sampler");
+        assert_eq!(state.status, LoopStatus::Succeeded);
+        assert_eq!(state.passed_count(), 5);
+
+        let st_val: Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join(STATE_FILE)).expect("read state"))
+                .expect("parse state.json");
+
+        let slots = st_val["worker_slots"]
+            .as_array()
+            .expect("worker_slots array");
+        assert!(!slots.is_empty());
+        assert!(slots.iter().all(|s| {
+            s.get("slot").is_some()
+                && s.get("status").and_then(Value::as_str) == Some("idle")
+                && s.get("elapsed_ms").is_some()
+        }));
+
+        let act = st_val["activity"].as_object().expect("activity object");
+        for key in [
+            "active_workers",
+            "target_workers",
+            "max_workers",
+            "queued",
+            "in_flight",
+            "done",
+            "failed",
+            "rate_per_min",
+            "eta_seconds",
+            "last_event_at",
+            "stalled",
+        ] {
+            assert!(act.contains_key(key), "missing activity.{key}");
+        }
+        assert_eq!(st_val["activity"]["done"], 5);
+        assert_eq!(st_val["activity"]["failed"], 0);
+        assert_eq!(st_val["activity"]["queued"], 0);
+        assert_eq!(st_val["activity"]["in_flight"], 0);
+        assert_eq!(st_val["activity"]["stalled"], false);
+
+        assert_eq!(st_val["scaler"]["adaptive"], true);
+        let history = st_val["scaler"]["history"]
+            .as_array()
+            .expect("scaler.history array");
+        assert!(!history.is_empty());
+        assert!(history.len() <= SCALER_HISTORY_CAP);
+        assert_eq!(history[0]["action"], "start");
+        assert_eq!(history[0]["next_workers"], 1);
+        assert!(history.iter().any(|d| d["action"] == "scale_up"));
 
         let _ = fs::remove_dir_all(&out_dir);
     }

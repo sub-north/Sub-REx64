@@ -1925,50 +1925,196 @@ pub struct PcStats {
     pub ram_used_gb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_total_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_drive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total_gb: Option<f64>,
+}
+
+fn parse_finite_f64(raw: Option<&str>) -> Option<f64> {
+    raw.map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("n/a")
+                && !s.eq_ignore_ascii_case("[n/a]")
+                && !s.eq_ignore_ascii_case("not supported")
+                && !s.eq_ignore_ascii_case("[not supported]")
+        })
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn round_to_2dp(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Parses `"cpu_percent|total_ram_kb|free_ram_kb|disk_drive|disk_free_bytes|disk_total_bytes"`
+/// emitted by the safe Windows CIM query, and also accepts the legacy 3-field format
+/// `"cpu_percent|total_ram_kb|free_ram_kb"`.
+/// Returns `(cpu_percent, ram_used_gb, ram_total_gb, disk_drive, disk_free_gb, disk_total_gb)`.
+pub fn parse_windows_system_stats(
+    line: &str,
+) -> (
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (None, None, None, None, None, None);
+    }
+    let mut parts = trimmed.split('|').map(str::trim);
+    let cpu_str = parts.next();
+    let total_str = parts.next();
+    let free_str = parts.next();
+    let disk_drive_str = parts.next();
+    let disk_free_str = parts.next();
+    let disk_total_str = parts.next();
+
+    let cpu_percent =
+        parse_finite_f64(cpu_str).map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+
+    let (ram_used_gb, ram_total_gb) =
+        match (parse_finite_f64(total_str), parse_finite_f64(free_str)) {
+            (Some(total_kb), Some(free_kb)) if total_kb > 0.0 && free_kb >= 0.0 => {
+                const KB_PER_GB: f64 = 1024.0 * 1024.0;
+                let total_gb = total_kb / KB_PER_GB;
+                let used_gb = (total_kb - free_kb).max(0.0) / KB_PER_GB;
+                (Some(round_to_2dp(used_gb)), Some(round_to_2dp(total_gb)))
+            }
+            _ => (None, None),
+        };
+
+    let disk_drive = disk_drive_str
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let (disk_free_gb, disk_total_gb) = match (
+        parse_finite_f64(disk_free_str),
+        parse_finite_f64(disk_total_str),
+    ) {
+        (Some(free_bytes), Some(total_bytes)) if total_bytes > 0.0 && free_bytes >= 0.0 => {
+            const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            let free_gb = free_bytes.min(total_bytes) / BYTES_PER_GIB;
+            let total_gb = total_bytes / BYTES_PER_GIB;
+            (Some(round_to_2dp(free_gb)), Some(round_to_2dp(total_gb)))
+        }
+        _ => (None, None),
+    };
+
+    (
+        cpu_percent,
+        ram_used_gb,
+        ram_total_gb,
+        disk_drive,
+        disk_free_gb,
+        disk_total_gb,
+    )
 }
 
 /// Parses `"cpu_percent|total_kb|free_kb"` emitted by the safe Windows CIM query.
 /// Returns `(cpu_percent, ram_used_gb, ram_total_gb)` falling back cleanly to `None`
 /// for malformed, partial, non-finite, or zero-total-memory inputs.
 pub fn parse_windows_pc_stats(line: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let (cpu_percent, ram_used_gb, ram_total_gb, _, _, _) = parse_windows_system_stats(line);
+    (cpu_percent, ram_used_gb, ram_total_gb)
+}
+
+/// Parses `"name, util_pct, mem_used_mib, mem_total_mib, temp_c"` emitted by
+/// `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`.
+/// Converts MiB to GiB rounded to 0.01, clamps GPU utilization to `0..=100`, and handles
+/// empty, malformed, partial, or `N/A` fields gracefully.
+/// Returns `(gpu_name, gpu_percent, vram_used_gb, vram_total_gb, gpu_temp_c)`.
+pub fn parse_nvidia_smi_stats(
+    line: &str,
+) -> (
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+) {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return (None, None, None);
+    if trimmed.is_empty() || !trimmed.contains(',') {
+        return (None, None, None, None, None);
     }
-    let mut parts = trimmed.split('|').map(str::trim);
-    let cpu_str = parts.next();
-    let total_str = parts.next();
-    let free_str = parts.next();
+    let mut parts = trimmed.split(',').map(str::trim);
+    let name_str = parts.next();
+    let util_str = parts.next();
+    let mem_used_str = parts.next();
+    let mem_total_str = parts.next();
+    let temp_str = parts.next();
 
-    let cpu_percent = cpu_str
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+    let gpu_name = name_str
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("n/a")
+                && !s.eq_ignore_ascii_case("[n/a]")
+                && !s.eq_ignore_ascii_case("not supported")
+                && !s.eq_ignore_ascii_case("[not supported]")
+        })
+        .map(str::to_owned);
 
-    let (ram_used_gb, ram_total_gb) = match (
-        total_str.and_then(|s| s.parse::<f64>().ok()),
-        free_str.and_then(|s| s.parse::<f64>().ok()),
+    let gpu_percent =
+        parse_finite_f64(util_str).map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+
+    let (vram_used_gb, vram_total_gb) = match (
+        parse_finite_f64(mem_used_str),
+        parse_finite_f64(mem_total_str),
     ) {
-        (Some(total_kb), Some(free_kb))
-            if total_kb.is_finite() && free_kb.is_finite() && total_kb > 0.0 && free_kb >= 0.0 =>
-        {
-            const KB_PER_GB: f64 = 1024.0 * 1024.0;
-            let total_gb = total_kb / KB_PER_GB;
-            let used_gb = (total_kb - free_kb).max(0.0) / KB_PER_GB;
+        (Some(used_mib), Some(total_mib)) if total_mib > 0.0 && used_mib >= 0.0 => {
+            const MIB_PER_GIB: f64 = 1024.0;
             (
-                Some((used_gb * 100.0).round() / 100.0),
-                Some((total_gb * 100.0).round() / 100.0),
+                Some(round_to_2dp(used_mib.min(total_mib) / MIB_PER_GIB)),
+                Some(round_to_2dp(total_mib / MIB_PER_GIB)),
             )
         }
         _ => (None, None),
     };
 
-    (cpu_percent, ram_used_gb, ram_total_gb)
+    let gpu_temp_c = parse_finite_f64(temp_str).map(round_to_2dp);
+
+    (
+        gpu_name,
+        gpu_percent,
+        vram_used_gb,
+        vram_total_gb,
+        gpu_temp_c,
+    )
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LivePcTelemetry {
+    cpu_percent: Option<f64>,
+    ram_used_gb: Option<f64>,
+    ram_total_gb: Option<f64>,
+    disk_drive: Option<String>,
+    disk_free_gb: Option<f64>,
+    disk_total_gb: Option<f64>,
+    gpu_name: Option<String>,
+    gpu_percent: Option<f64>,
+    gpu_temp_c: Option<f64>,
+    vram_used_gb: Option<f64>,
+    vram_total_gb: Option<f64>,
 }
 
 #[cfg(windows)]
-fn query_windows_pc_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
+fn query_windows_pc_stats() -> LivePcTelemetry {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -1976,11 +2122,46 @@ fn query_windows_pc_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
     use std::time::{Duration, Instant};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CACHE_TTL: Duration = Duration::from_secs(10);
+    const CACHE_TTL: Duration = Duration::from_secs(5);
     const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-    const PS_SCRIPT: &str = "$os=Get-CimInstance Win32_OperatingSystem; $cpu=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; Write-Output \"$cpu|$($os.TotalVisibleMemorySize)|$($os.FreePhysicalMemory)\"";
+    const PS_SCRIPT: &str = r#"$os=Get-CimInstance Win32_OperatingSystem; $cpu=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $d=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"; Write-Output "$cpu|$($os.TotalVisibleMemorySize)|$($os.FreePhysicalMemory)|$($d.DeviceID)|$($d.FreeSpace)|$($d.Size)""#;
 
-    type CachedStats = (Instant, (Option<f64>, Option<f64>, Option<f64>));
+    fn run_with_timeout(cmd: &mut Command, timeout: Duration, max_bytes: u64) -> Option<String> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().ok()?;
+        let deadline = Instant::now() + timeout;
+        let exited_ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        if !exited_ok {
+            return None;
+        }
+        let stdout = child.stdout.take()?;
+        let mut buf = Vec::with_capacity(128);
+        stdout.take(max_bytes).read_to_end(&mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    }
+
+    type CachedStats = (Instant, LivePcTelemetry);
     static CACHE: OnceLock<Mutex<Option<CachedStats>>> = OnceLock::new();
 
     let cache = CACHE.get_or_init(|| Mutex::new(None));
@@ -1988,78 +2169,79 @@ fn query_windows_pc_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some((captured_at, stats)) = *guard
+    if let Some((captured_at, stats)) = guard.as_ref()
         && captured_at.elapsed() < CACHE_TTL
     {
-        return stats;
+        return stats.clone();
     }
 
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+    let mut stats = LivePcTelemetry::default();
 
-    let mut stats = (None, None, None);
-    if let Ok(mut child) = cmd.spawn() {
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        let mut exited_ok = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exited_ok = status.success();
-                    break;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
-        if exited_ok && let Some(stdout) = child.stdout.take() {
-            let mut buf = Vec::with_capacity(128);
-            if stdout.take(1024).read_to_end(&mut buf).is_ok()
-                && let Ok(text) = std::str::from_utf8(&buf)
-            {
-                let last_line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-                stats = parse_windows_pc_stats(last_line);
-            }
-        }
+    let mut ps_cmd = Command::new("powershell");
+    ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT]);
+    if let Some(text) = run_with_timeout(&mut ps_cmd, QUERY_TIMEOUT, 1024) {
+        let last_line = text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        let (cpu, ram_used, ram_total, disk_drive, disk_free, disk_total) =
+            parse_windows_system_stats(last_line);
+        stats.cpu_percent = cpu;
+        stats.ram_used_gb = ram_used;
+        stats.ram_total_gb = ram_total;
+        stats.disk_drive = disk_drive;
+        stats.disk_free_gb = disk_free;
+        stats.disk_total_gb = disk_total;
     }
 
-    *guard = Some((Instant::now(), stats));
+    let mut gpu_cmd = Command::new("nvidia-smi");
+    gpu_cmd.args([
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    if let Some(text) = run_with_timeout(&mut gpu_cmd, QUERY_TIMEOUT, 1024) {
+        let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let (gpu_name, gpu_percent, vram_used_gb, vram_total_gb, gpu_temp_c) =
+            parse_nvidia_smi_stats(first_line);
+        stats.gpu_name = gpu_name;
+        stats.gpu_percent = gpu_percent;
+        stats.vram_used_gb = vram_used_gb;
+        stats.vram_total_gb = vram_total_gb;
+        stats.gpu_temp_c = gpu_temp_c;
+    }
+
+    *guard = Some((Instant::now(), stats.clone()));
     stats
 }
 
 #[cfg(not(windows))]
-fn query_windows_pc_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
-    (None, None, None)
+fn query_windows_pc_stats() -> LivePcTelemetry {
+    LivePcTelemetry::default()
 }
 
 impl PcStats {
     /// Detects logical thread count cleanly in pure safe Rust (`std::thread::available_parallelism`)
-    /// and populates cached CPU / RAM telemetry on Windows without `unsafe`.
+    /// and populates cached CPU / RAM / Disk / GPU / VRAM telemetry on Windows without `unsafe`.
     pub fn detect_local(host_label: impl Into<String>) -> Self {
         let logical_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let (cpu_percent, ram_used_gb, ram_total_gb) = query_windows_pc_stats();
+        let live = query_windows_pc_stats();
         Self {
             host_label: host_label.into(),
             logical_threads,
-            cpu_percent,
-            ram_used_gb,
-            ram_total_gb,
+            cpu_percent: live.cpu_percent,
+            ram_used_gb: live.ram_used_gb,
+            ram_total_gb: live.ram_total_gb,
+            disk_drive: live.disk_drive,
+            disk_free_gb: live.disk_free_gb,
+            disk_total_gb: live.disk_total_gb,
+            gpu_name: live.gpu_name,
+            gpu_percent: live.gpu_percent,
+            gpu_temp_c: live.gpu_temp_c,
+            vram_used_gb: live.vram_used_gb,
+            vram_total_gb: live.vram_total_gb,
         }
     }
 }
@@ -2988,13 +3170,40 @@ th{color:var(--muted);font-weight:600}
         (Some(u), None) => format!("{u:.1} GB used"),
         (None, None) => "n/a".to_owned(),
     };
+    let disk_label = pc.disk_drive.as_deref().unwrap_or("Disk");
+    let disk_str = match (pc.disk_free_gb, pc.disk_total_gb) {
+        (Some(f), Some(t)) => format!("{f:.1} / {t:.1} GB free"),
+        (None, Some(t)) => format!("n/a / {t:.1} GB"),
+        (Some(f), None) => format!("{f:.1} GB free"),
+        (None, None) => "n/a".to_owned(),
+    };
+    let gpu_str = match (pc.gpu_name.as_deref(), pc.gpu_percent, pc.gpu_temp_c) {
+        (Some(name), Some(pct), Some(temp)) => format!("{name} ({pct:.1}%, {temp:.1} C)"),
+        (Some(name), Some(pct), None) => format!("{name} ({pct:.1}%)"),
+        (Some(name), None, Some(temp)) => format!("{name} ({temp:.1} C)"),
+        (Some(name), None, None) => name.to_owned(),
+        (None, Some(pct), Some(temp)) => format!("{pct:.1}%, {temp:.1} C"),
+        (None, Some(pct), None) => format!("{pct:.1}%"),
+        (None, None, Some(temp)) => format!("{temp:.1} C"),
+        (None, None, None) => "n/a".to_owned(),
+    };
+    let vram_str = match (pc.vram_used_gb, pc.vram_total_gb) {
+        (Some(u), Some(t)) => format!("{u:.2} / {t:.2} GB"),
+        (None, Some(t)) => format!("n/a / {t:.2} GB"),
+        (Some(u), None) => format!("{u:.2} GB used"),
+        (None, None) => "n/a".to_owned(),
+    };
     html.push_str(r#"<div class="panel"><h2>PC Stats</h2>"#);
     html.push_str(&format!(
-        r#"<div class="kv"><span>Host</span><strong>{}</strong></div><div class="kv"><span>Logical Threads</span><strong>{}</strong></div><div class="kv"><span>CPU</span><strong>{}</strong></div><div class="kv"><span>RAM</span><strong>{}</strong></div>"#,
+        r#"<div class="kv"><span>Host</span><strong>{}</strong></div><div class="kv"><span>Logical Threads</span><strong>{}</strong></div><div class="kv"><span>CPU</span><strong>{}</strong></div><div class="kv"><span>RAM</span><strong>{}</strong></div><div class="kv"><span>Disk ({})</span><strong>{}</strong></div><div class="kv"><span>GPU</span><strong>{}</strong></div><div class="kv"><span>VRAM</span><strong>{}</strong></div>"#,
         escape_html(&pc.host_label),
         pc.logical_threads,
         escape_html(&cpu_str),
-        escape_html(&ram_str)
+        escape_html(&ram_str),
+        escape_html(disk_label),
+        escape_html(&disk_str),
+        escape_html(&gpu_str),
+        escape_html(&vram_str)
     ));
     html.push_str("</div>");
 
@@ -3711,5 +3920,115 @@ mod tests {
         // Bad / empty lines -> all None
         assert_eq!(parse_windows_pc_stats(""), (None, None, None));
         assert_eq!(parse_windows_pc_stats("not|valid|data"), (None, None, None));
+    }
+
+    #[test]
+    fn parse_windows_system_stats_handles_6_field_legacy_and_bad_input() {
+        // 6-field: CPU 42.16%, 32 GiB total / 12 GiB free RAM -> 20.00 / 32.00 GiB,
+        // C: disk 250 GiB free / 1000 GiB total.
+        assert_eq!(
+            parse_windows_system_stats("42.16|33554432|12582912|C:|268435456000|1073741824000\r\n"),
+            (
+                Some(42.2),
+                Some(20.0),
+                Some(32.0),
+                Some("C:".to_owned()),
+                Some(250.0),
+                Some(1000.0),
+            )
+        );
+        // Legacy 3-field format stays supported with None disk fields.
+        assert_eq!(
+            parse_windows_system_stats("37.54|16777216|6291456"),
+            (Some(37.5), Some(10.0), Some(16.0), None, None, None)
+        );
+        // Missing disk or zero total disk falls back cleanly to None.
+        assert_eq!(
+            parse_windows_system_stats("10|16777216|6291456|C:|0|0"),
+            (
+                Some(10.0),
+                Some(10.0),
+                Some(16.0),
+                Some("C:".to_owned()),
+                None,
+                None,
+            )
+        );
+        // Bad / empty input.
+        assert_eq!(
+            parse_windows_system_stats(""),
+            (None, None, None, None, None, None)
+        );
+        assert_eq!(
+            parse_windows_system_stats("bad|data|here||nan|inf"),
+            (None, None, None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn parse_nvidia_smi_stats_handles_rtx_4070_ti_super_and_bad_partial_input() {
+        // Real RTX 4070 Ti SUPER output: 3522 MiB = 3.44 GiB, 16376 MiB = 15.99 GiB
+        assert_eq!(
+            parse_nvidia_smi_stats("NVIDIA GeForce RTX 4070 Ti SUPER, 34, 3522, 16376, 42.55\r\n"),
+            (
+                Some("NVIDIA GeForce RTX 4070 Ti SUPER".to_owned()),
+                Some(34.0),
+                Some(3.44),
+                Some(15.99),
+                Some(42.55),
+            )
+        );
+        // Utilization clamped to 0..=100.
+        assert_eq!(
+            parse_nvidia_smi_stats("Test GPU, 145.6, 1024, 8192, 50"),
+            (
+                Some("Test GPU".to_owned()),
+                Some(100.0),
+                Some(1.0),
+                Some(8.0),
+                Some(50.0),
+            )
+        );
+        assert_eq!(
+            parse_nvidia_smi_stats("Test GPU, -5, 1024, 8192, 50"),
+            (
+                Some("Test GPU".to_owned()),
+                Some(0.0),
+                Some(1.0),
+                Some(8.0),
+                Some(50.0),
+            )
+        );
+        // N/A and partial fields fall back cleanly.
+        assert_eq!(
+            parse_nvidia_smi_stats("NVIDIA GeForce RTX 4070 Ti SUPER, N/A, [Not Supported], 16376, N/A"),
+            (
+                Some("NVIDIA GeForce RTX 4070 Ti SUPER".to_owned()),
+                None,
+                None,
+                None,
+                None,
+            )
+        );
+        assert_eq!(
+            parse_nvidia_smi_stats("NVIDIA GeForce RTX 4070 Ti SUPER, 18.4"),
+            (
+                Some("NVIDIA GeForce RTX 4070 Ti SUPER".to_owned()),
+                Some(18.4),
+                None,
+                None,
+                None,
+            )
+        );
+        // Empty / non-CSV / error sentence input.
+        assert_eq!(parse_nvidia_smi_stats(""), (None, None, None, None, None));
+        assert_eq!(
+            parse_nvidia_smi_stats("NVIDIA-SMI has failed because it couldn't communicate with the driver."),
+            (None, None, None, None, None)
+        );
+        assert_eq!(
+            parse_nvidia_smi_stats("N/A, N/A, 0, 0, nan"),
+            (None, None, None, None, None)
+        );
     }
 }
