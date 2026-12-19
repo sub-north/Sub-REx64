@@ -851,20 +851,38 @@ pub fn discover_workspace_root() -> PathBuf {
 }
 
 pub fn find_engine_binary(root: &Path) -> Option<PathBuf> {
-    let candidates = [
+    let bin_name = if cfg!(windows) {
+        "sub-nano-rust.exe"
+    } else {
+        "sub-nano-rust"
+    };
+    let mut candidates = Vec::new();
+    // 1. Portable release zip: `sub-nano-rust.exe` sitting right next to `sub-rex64-gpui.exe`
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(bin_name));
+    }
+    // 2. Cloned `Sub-REx64` repo layout (`rust/target/release`)
+    candidates.push(root.join("rust").join("target").join("release").join(bin_name));
+    candidates.push(root.join("rust").join("target").join("debug").join(bin_name));
+    // 3. Multi-repo workspace layout (`repos/sub-nano-rust/rust/target/release`)
+    candidates.push(
         root.join("repos")
             .join("sub-nano-rust")
             .join("rust")
             .join("target")
             .join("release")
-            .join(if cfg!(windows) { "sub-nano-rust.exe" } else { "sub-nano-rust" }),
+            .join(bin_name),
+    );
+    candidates.push(
         root.join("repos")
             .join("sub-nano-rust")
             .join("rust")
             .join("target")
             .join("debug")
-            .join(if cfg!(windows) { "sub-nano-rust.exe" } else { "sub-nano-rust" }),
-    ];
+            .join(bin_name),
+    );
     candidates.into_iter().find(|p| p.is_file())
 }
 

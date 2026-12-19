@@ -35,7 +35,7 @@ pub const LABEL_RUST: &str = "SubNano Rust";
 pub const LABEL_CPP: &str = "SubNano C++";
 pub const LABEL_ULTRA: &str = "SubNano Ultra";
 
-pub const DEFAULT_ZWORD_BIN: &str = r"C:\Users\G4mer\Desktop\RE\zword\bin\zword.exe";
+pub const DEFAULT_ZWORD_BIN: &str = "zword.exe";
 
 const GATE_NAME: &str = "windows-x64-pe-recompile-and-compare";
 const DECOMPILE_BUDGET_MS: u64 = 600_000;

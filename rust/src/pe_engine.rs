@@ -27,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Default location of the received Zword binary on Windows.
-pub const DEFAULT_ZWORD_BIN: &str = r"C:\Users\G4mer\Desktop\RE\zword\bin\zword.exe";
+pub const DEFAULT_ZWORD_BIN: &str = "zword.exe";
 
 /// Environment variable overriding the `zword.exe` path.
 pub const ZWORD_BIN_ENV: &str = "ZWORD_BIN";
@@ -198,7 +198,7 @@ impl ZwordConfig {
     /// Resolve `zword.exe` using priority:
     /// 1. `explicit` path (if provided)
     /// 2. `ZWORD_BIN` environment variable
-    /// 3. [`DEFAULT_ZWORD_BIN`] (`C:\Users\G4mer\Desktop\RE\zword\bin\zword.exe`)
+    /// 3. [`DEFAULT_ZWORD_BIN`] (`zword.exe` on `PATH`)
     /// 4. `PATH` lookup for `zword.exe` / `zword`
     pub fn resolve(explicit: Option<&Path>) -> Self {
         let env_bin = std::env::var_os(ZWORD_BIN_ENV);
