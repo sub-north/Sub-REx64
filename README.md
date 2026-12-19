@@ -13,7 +13,7 @@ Built on top of the verified Python-free `sub-nano-rust` foundation (`7634764`) 
 
 ## Verified state
 
-- **Tests:** `167` lib + `17` bin = **`184/184` passing** (`cargo test --release --manifest-path rust/Cargo.toml`), zero new crates, zero `unsafe` in new modules
+- **Tests:** `168` lib + `17` bin = **`185/185` passing** (`cargo test --release --manifest-path rust/Cargo.toml`), zero new crates, zero `unsafe` in new modules
 - **Nanolize contract:** `51` operations, exact digest `86d44433067e9d6d315844ef14e35788f0ea18c60383eb4071199ad978db88c4`
 - **Frozen checks (via `candidate/rust` @ `496ccb9`):** **10/10 passed**, budget met (`1,493,500` vs `9,516,565` baseline, target `4,758,282`). Note: overall status reported `unverified` solely due to `environment_changed` (`PATH` updated from `tbrze` to `G4mer`).
 - **Live 4-way PE benchmark (Windows x64, pinned single core):** all 4 builds **6/6 functions, 33/33 vectors PASS**; selection `original: 0, rust: 2, cpp: 4`; Ultra `0.0904 s` vs Original `0.6066 s` (**6.7x faster**), `3.45 MiB` vs `5.13 MiB`, `774,656 B` vs `39,587,840 B` (**51x smaller**)
@@ -37,4 +37,4 @@ $bin = ".\rust\target\release\sub-nano-rust.exe"
 & $bin codegraph build .\rust\src --out .\codegraph.json
 ```
 
-Origin: anchored from `sub-nano-rust` commit `7634764`. License: Apache-2.0.
+Origin: anchored from `sub-nano-rust` commit `8df5073` (28/51 Nanolize MCP tools wired + 8 separate `pe_*` tools). License: Apache-2.0.
