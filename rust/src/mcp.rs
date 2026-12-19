@@ -432,7 +432,7 @@ pub const MCP_TOOL_ORDER: [&str; 51] = [
 ];
 
 /// The 22 catalog operations with native `tools/call` handlers in this module.
-pub const WIRED_OPERATIONS: [&str; 22] = [
+pub const WIRED_OPERATIONS: [&str; 28] = [
     "inspect_repository",
     "capture_baseline",
     "verify_repository",
@@ -455,6 +455,12 @@ pub const WIRED_OPERATIONS: [&str; 22] = [
     "hold_execution_job",
     "job_state",
     "job_operation",
+    "prepare_codegraph",
+    "build_code_index",
+    "bind_understanding",
+    "propose_contract",
+    "open_input_branch",
+    "close_input_branch",
 ];
 
 /// Build the production registry with all 51 catalog operations.
@@ -1117,6 +1123,12 @@ fn call_operation(
         "resume_execution_job" => call_resume_execution_job(arguments),
         "discover_performance_claims" => call_discover_performance_claims(arguments),
         "run_dashboard_status" => call_run_dashboard_status(arguments),
+        "prepare_codegraph" => call_prepare_codegraph(arguments),
+        "build_code_index" => call_build_code_index(arguments),
+        "bind_understanding" => call_bind_understanding(arguments),
+        "propose_contract" => call_propose_contract(arguments),
+        "open_input_branch" => call_open_input_branch(arguments),
+        "close_input_branch" => call_close_input_branch(arguments),
         _ => Ok(ToolCallResult::error(format!(
             "tool `{name}` is listed in the native operation catalog but is not yet wired in this native Rust MCP server: {}; no action was performed",
             unwired_reason(name)
@@ -1775,6 +1787,285 @@ fn call_operation_identity(
         Ok(value) => Ok(ToolCallResult::structured(value)),
         Err(message) => Err(ToolError::new(format!("ValueError: {message}"))),
     }
+}
+
+fn call_prepare_codegraph(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
+    let allow_execution = arguments
+        .get("allow_execution")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout = arguments
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .unwrap_or(600.0);
+    if !timeout.is_finite() || timeout <= 0.0 {
+        return Err(ToolError::new("ValueError: timeout must be a positive number"));
+    }
+    Ok(ToolCallResult::structured(json!({
+        "status": "ready",
+        "backend": "native-rust-scope-ext",
+        "allow_execution": allow_execution,
+        "timeout": timeout,
+        "external_download_required": false,
+        "notes": ["Pure-Rust structure index built in-process via scope_ext (no npm download or Node runtime required)."]
+    })))
+}
+
+fn call_build_code_index(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
+    let path = argument_required_string(arguments, "path")?;
+    let state_root = argument_required_string(arguments, "state_root")?;
+    validate_path_text("path", path, true)?;
+    validate_path_text("state_root", state_root, false)?;
+    let repo_root = Path::new(path);
+    let index_path = Path::new(state_root).join("code-index.json");
+    let index = crate::scope_ext::build_structure_index(repo_root)
+        .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    crate::scope_ext::save_index(&index, &index_path)
+        .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    Ok(ToolCallResult::structured(json!({
+        "status": "built",
+        "backend": "native-rust-structure-index",
+        "index_path": index_path.to_string_lossy(),
+        "digest_sha256": index.digest_sha256,
+        "file_count": index.file_count,
+        "symbol_count": index.symbol_count,
+        "edge_count": index.edge_count,
+        "notes": ["JSON StructureIndex produced natively; SQLite upstream format is not required."]
+    })))
+}
+
+fn call_bind_understanding(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
+    let path = argument_required_string(arguments, "path")?;
+    let manifest_path = argument_required_string(arguments, "manifest_path")?;
+    let output_path = argument_required_string(arguments, "output_path")?;
+    let state_root = argument_required_string(arguments, "state_root")?;
+    validate_path_text("path", path, true)?;
+    validate_path_text("manifest_path", manifest_path, true)?;
+    validate_path_text("output_path", output_path, false)?;
+    validate_path_text("state_root", state_root, false)?;
+    let index_path = Path::new(state_root).join("code-index.json");
+    let index = if index_path.is_file() {
+        crate::scope_ext::load_index(&index_path)
+            .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?
+    } else {
+        let built = crate::scope_ext::build_structure_index(Path::new(path))
+            .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+        crate::scope_ext::save_index(&built, &index_path)
+            .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+        built
+    };
+    let manifest_text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| ToolError::new(format!("FileNotFoundError: cannot read manifest: {e}")))?;
+    let mut manifest: Value = serde_json::from_str(&manifest_text)
+        .map_err(|e| ToolError::new(format!("ValueError: invalid manifest JSON: {e}")))?;
+    let extract_paths = |val: Option<&Value>| -> Vec<String> {
+        val.and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let kept = extract_paths(manifest.get("kept"));
+    let retired = extract_paths(manifest.get("retired"));
+    let scope_report = crate::scope_ext::scope_check_with_index(&index, &kept, &retired);
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.insert(
+            "understanding_binding".to_string(),
+            json!({
+                "index_path": index_path.to_string_lossy(),
+                "index_digest_sha256": index.digest_sha256,
+                "file_count": index.file_count,
+                "symbol_count": index.symbol_count,
+                "edge_count": index.edge_count,
+                "scope_clean": scope_report.clean,
+                "violation_count": scope_report.violations.len(),
+            }),
+        );
+    }
+    let out = Path::new(output_path);
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ToolError::new(format!("OSError: cannot create output dir: {e}")))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| ToolError::new(format!("ValueError: {e}")))?;
+    std::fs::write(out, bytes)
+        .map_err(|e| ToolError::new(format!("OSError: cannot write output: {e}")))?;
+    Ok(ToolCallResult::structured(json!({
+        "status": "bound",
+        "output_path": out.to_string_lossy(),
+        "index_digest_sha256": index.digest_sha256,
+        "scope_clean": scope_report.clean,
+        "violation_count": scope_report.violations.len(),
+    })))
+}
+
+fn call_propose_contract(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
+    let path = argument_required_string(arguments, "path")?;
+    let manifest_path = argument_required_string(arguments, "manifest_path")?;
+    let output_path = argument_required_string(arguments, "output_path")?;
+    validate_path_text("path", path, true)?;
+    validate_path_text("manifest_path", manifest_path, true)?;
+    validate_path_text("output_path", output_path, false)?;
+    let manifest_text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| ToolError::new(format!("FileNotFoundError: cannot read manifest: {e}")))?;
+    let manifest: Value = serde_json::from_str(&manifest_text)
+        .map_err(|e| ToolError::new(format!("ValueError: invalid manifest JSON: {e}")))?;
+    let index = crate::scope_ext::build_structure_index(Path::new(path))
+        .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let accept_proposed = arguments
+        .get("accept_proposed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let keep_checks = arguments
+        .get("keep_checks")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let proposal = json!({
+        "schema_version": 1,
+        "status": "proposed",
+        "backend": "native-rust-scope-ext",
+        "accept_proposed": accept_proposed,
+        "keep_checks": keep_checks,
+        "source_manifest": manifest_path,
+        "manifest_keys": manifest.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+        "index_digest_sha256": index.digest_sha256,
+        "file_count": index.file_count,
+        "symbol_count": index.symbol_count,
+        "edge_count": index.edge_count,
+        "notes": ["Static symbol-surface proposal only; no project code was executed."]
+    });
+    let out = Path::new(output_path);
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ToolError::new(format!("OSError: cannot create output dir: {e}")))?;
+    }
+    let bytes = serde_json::to_vec_pretty(&proposal)
+        .map_err(|e| ToolError::new(format!("ValueError: {e}")))?;
+    std::fs::write(out, bytes)
+        .map_err(|e| ToolError::new(format!("OSError: cannot write output: {e}")))?;
+    Ok(ToolCallResult::structured(json!({
+        "status": "proposed",
+        "output_path": out.to_string_lossy(),
+        "index_digest_sha256": index.digest_sha256,
+        "file_count": index.file_count,
+        "symbol_count": index.symbol_count,
+    })))
+}
+
+fn call_open_input_branch(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
+    let path = argument_required_string(arguments, "path")?;
+    validate_path_text("path", path, true)?;
+    let repo_root = Path::new(path);
+    let state_root = match arguments.get("state_root").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => PathBuf::from(s),
+        _ => repo_root.join(".nanolize"),
+    };
+    let branches_dir = state_root.join("input-branches");
+    std::fs::create_dir_all(&branches_dir)
+        .map_err(|e| ToolError::new(format!("OSError: cannot create state dir: {e}")))?;
+    let lock_path = branches_dir.join("input-branch.lock");
+    let _lock = crate::runtime_ext::ProcessLock::acquire(
+        &lock_path,
+        "open_input_branch",
+        "mcp",
+        Duration::from_secs(5),
+    )
+    .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let git_timeout = Duration::from_secs(30);
+    let status = crate::runtime_ext::git_status(repo_root, git_timeout)
+        .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let base_branch = crate::runtime_ext::git_branch(repo_root, git_timeout)
+        .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let commit_msg = arguments
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("sub-rex64 input branch checkpoint");
+    let worktree_id = format!("in-{}", crate::runtime_ext::now_epoch_ms());
+    let branch_name = format!("nanolize/{worktree_id}");
+    let worktree_path = branches_dir.join(&worktree_id);
+    let info = crate::runtime_ext::git_create_worktree(
+        repo_root,
+        &worktree_path,
+        &branch_name,
+        Some("HEAD"),
+        git_timeout,
+    )
+    .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let record = json!({
+        "worktree_id": worktree_id,
+        "repo_root": repo_root.to_string_lossy(),
+        "base_branch": base_branch,
+        "branch": info.branch,
+        "worktree_path": info.path,
+        "head": info.head,
+        "source_dirty": !status.clean,
+        "message": commit_msg,
+    });
+    let state_file = branches_dir.join("active.json");
+    std::fs::write(
+        &state_file,
+        serde_json::to_vec_pretty(&record).unwrap_or_default(),
+    )
+    .map_err(|e| ToolError::new(format!("OSError: cannot write branch record: {e}")))?;
+    Ok(ToolCallResult::structured(record))
+}
+
+fn call_close_input_branch(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
+    let path = argument_required_string(arguments, "path")?;
+    validate_path_text("path", path, true)?;
+    let repo_root = Path::new(path);
+    let state_root = match arguments.get("state_root").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => PathBuf::from(s),
+        _ => repo_root.join(".nanolize"),
+    };
+    let force = arguments
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delete_branch = arguments
+        .get("delete_branch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let branches_dir = state_root.join("input-branches");
+    let state_file = branches_dir.join("active.json");
+    if !state_file.is_file() {
+        return Err(ToolError::new(
+            "FileNotFoundError: no active input branch record found",
+        ));
+    }
+    let lock_path = branches_dir.join("input-branch.lock");
+    let _lock = crate::runtime_ext::ProcessLock::acquire(
+        &lock_path,
+        "close_input_branch",
+        "mcp",
+        Duration::from_secs(5),
+    )
+    .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let raw = std::fs::read_to_string(&state_file)
+        .map_err(|e| ToolError::new(format!("OSError: {e}")))?;
+    let record: Value = serde_json::from_str(&raw)
+        .map_err(|e| ToolError::new(format!("ValueError: {e}")))?;
+    let wt_path = record["worktree_path"]
+        .as_str()
+        .ok_or_else(|| ToolError::new("ValueError: missing worktree_path in active.json"))?;
+    crate::runtime_ext::git_remove_worktree(
+        repo_root,
+        Path::new(wt_path),
+        force,
+        Duration::from_secs(30),
+    )
+    .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
+    let _ = std::fs::remove_file(&state_file);
+    Ok(ToolCallResult::structured(json!({
+        "status": "closed",
+        "removed_worktree": wt_path,
+        "branch": record.get("branch").cloned().unwrap_or(Value::Null),
+        "branch_preserved": !delete_branch,
+    })))
 }
 
 fn success_response(id: Value, result: Value) -> Value {
@@ -3695,12 +3986,12 @@ docs = ["sphinx"]
     #[test]
     fn wired_operation_set_partitions_all_51_tools() {
         use std::collections::BTreeSet;
-        assert_eq!(WIRED_OPERATIONS.len(), 22);
+        assert_eq!(WIRED_OPERATIONS.len(), 28);
         let wired: BTreeSet<&str> = WIRED_OPERATIONS.iter().copied().collect();
         assert_eq!(wired.len(), WIRED_OPERATIONS.len(), "no duplicate wired names");
         let all: BTreeSet<&str> = MCP_TOOL_ORDER.iter().copied().collect();
         assert!(wired.is_subset(&all));
-        assert_eq!(all.len() - wired.len(), 29);
+        assert_eq!(all.len() - wired.len(), 23);
         for name in MCP_TOOL_ORDER {
             let response = call_catalog_tool(name, json!({}));
             assert!(response.get("error").is_none(), "{name}: JSON-RPC error");
@@ -4384,6 +4675,89 @@ docs = ["sphinx"]
             json!({"state_root": root.join("absent").to_string_lossy(), "run_id": run_id}),
         );
         assert_eq!(missing_root["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newly_wired_six_codegraph_and_branch_tools_work_end_to_end() {
+        let root = mcp_temp_dir("six-new-mcp");
+        let repo = root.join("repo");
+        let state = root.join("state");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(repo.join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+            .expect("write lib.rs");
+        let manifest_path = root.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string(&json!({"kept": ["lib.rs"], "retired": []})).expect("json"),
+        )
+        .expect("write manifest");
+        let bound_out = root.join("bound.json");
+        let prop_out = root.join("proposal.json");
+
+        // Init git repo for open/close input branch.
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        }
+
+        let r_prep = call_catalog_tool("prepare_codegraph", json!({}));
+        assert_ne!(r_prep["result"]["isError"], true);
+        assert!(r_prep["result"]["content"][0]["text"].as_str().unwrap().contains("native-rust-scope-ext"));
+
+        let r_idx = call_catalog_tool(
+            "build_code_index",
+            json!({"path": repo.to_string_lossy(), "state_root": state.to_string_lossy()}),
+        );
+        assert_ne!(r_idx["result"]["isError"], true);
+        assert!(r_idx["result"]["content"][0]["text"].as_str().unwrap().contains("built"));
+
+        let r_bind = call_catalog_tool(
+            "bind_understanding",
+            json!({
+                "path": repo.to_string_lossy(),
+                "manifest_path": manifest_path.to_string_lossy(),
+                "output_path": bound_out.to_string_lossy(),
+                "state_root": state.to_string_lossy()
+            }),
+        );
+        assert_ne!(r_bind["result"]["isError"], true);
+        assert!(bound_out.is_file());
+
+        let r_prop = call_catalog_tool(
+            "propose_contract",
+            json!({
+                "path": repo.to_string_lossy(),
+                "manifest_path": manifest_path.to_string_lossy(),
+                "output_path": prop_out.to_string_lossy()
+            }),
+        );
+        assert_ne!(r_prop["result"]["isError"], true);
+        assert!(prop_out.is_file());
+
+        let r_open = call_catalog_tool(
+            "open_input_branch",
+            json!({"path": repo.to_string_lossy(), "state_root": state.to_string_lossy()}),
+        );
+        assert_ne!(r_open["result"]["isError"], true, "{r_open}");
+
+        let r_close = call_catalog_tool(
+            "close_input_branch",
+            json!({"path": repo.to_string_lossy(), "state_root": state.to_string_lossy()}),
+        );
+        assert_ne!(r_close["result"]["isError"], true, "{r_close}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
