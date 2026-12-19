@@ -170,7 +170,7 @@
      it wrote is here only once the main job imported it, which saves a candidate and fills the layers. */
   function implemented(view, ix) {
     if (!jobOf(view)) return false;
-    if (delivered(view) || reached(view, "accepted") || (ix && ix.full)) return true;
+    if (delivered(view) || reached(view, "accepted") || (ix && ix.full && ix.full.partial_rewrite !== true)) return true;
     const layers = list(ledgerOf(view).layers).filter(layer => layer && typeof layer === "object");
     if (layers.length) return layers.every(layer => layer.state === "done");
     return reached(view, "candidate");
@@ -397,7 +397,7 @@
           live: marks(id), tests: tally(assignment.live, counted), leaf: true, ready: false, wrote: false, kept: true, reason, result, verdict, unlisted});
         continue;
       }
-      const state = !has ? (ready ? "ready" : "dim") : said.state === "open" ? "wrote" : said.state;
+      const state = !has ? (round && round.partial_rewrite === true && assignment.status === "failed" ? "fail" : ready ? "ready" : "dim") : said.state === "open" ? "wrote" : said.state;
       const gap = !unlisted && state !== "pass" && (settledNow || node.leaf_test === "exempted")
         && (marked || ["failed", "partial", "untested"].includes(assignment.status)
           || (has && Boolean(round) && (verdict ? state === "wrote" : result === "partial" || result === "untested")));
