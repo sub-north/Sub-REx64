@@ -161,14 +161,21 @@ fn canonicalize_json(value: &Value) -> Value {
 }
 
 /// Serialize a JSON value canonically to bytes.
-pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
+pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>> {
     let canonical = canonicalize_json(value);
-    serde_json::to_vec(&canonical).unwrap_or_default()
+    serde_json::to_vec(&canonical).map_err(|err| {
+        SubBerryError::new(
+            ErrorCode::JournalError,
+            format!("failed to serialize canonical JSON: {err}"),
+        )
+    })
 }
 
 /// Compute the canonical SHA-256 content digest of a JSON value.
 pub fn content_digest(value: &Value) -> String {
-    sha256_hex(&canonical_json_bytes(value))
+    let bytes = canonical_json_bytes(value)
+        .expect("canonical JSON serialization of serde_json::Value must succeed");
+    sha256_hex(&bytes)
 }
 
 /// Current wall-clock timestamp in Unix epoch milliseconds.
@@ -613,7 +620,7 @@ impl InputSchema {
     }
 
     pub fn validate(&self, input: &Value) -> Result<()> {
-        let encoded_len = canonical_json_bytes(input).len();
+        let encoded_len = canonical_json_bytes(input)?.len();
         if encoded_len > self.max_bytes {
             return Err(SubBerryError::new(
                 ErrorCode::InvalidCallInput,
@@ -715,6 +722,8 @@ pub struct Port {
     pub queue_capacity: usize,
     pub queue_closed: bool,
     pub next_position: u64,
+    #[serde(default)]
+    pub consumed_position: u64,
     pub queue: VecDeque<PortMessage>,
 }
 
@@ -742,6 +751,7 @@ impl Port {
             queue_capacity: DEFAULT_PORT_QUEUE_CAPACITY,
             queue_closed: false,
             next_position: 1,
+            consumed_position: 0,
             queue: VecDeque::new(),
         }
     }
@@ -772,6 +782,35 @@ impl Port {
         self
     }
 
+    /// Compact already-consumed messages up to `self.consumed_position`.
+    fn compact_consumed(&mut self) -> usize {
+        let mut drained = 0usize;
+        while let Some(front) = self.queue.front() {
+            if front.position <= self.consumed_position {
+                self.queue.pop_front();
+                drained += 1;
+            } else {
+                break;
+            }
+        }
+        drained
+    }
+
+    /// Acknowledge and drop consumed messages with `position <= up_to_position`
+    /// in FIFO order, freeing bounded queue capacity without altering monotonic
+    /// sequence numbers (`next_position`).
+    pub fn drain_read(&mut self, up_to_position: u64) -> usize {
+        self.consumed_position = self.consumed_position.max(up_to_position);
+        self.compact_consumed()
+    }
+
+    /// Drain messages up to `after_position` and return the next unread message
+    /// strictly after `after_position` (advancing queue space for streaming consumers).
+    pub fn read_next(&mut self, after_position: u64) -> Option<PortReadResult> {
+        self.drain_read(after_position);
+        self.read_after(after_position)
+    }
+
     /// Push a message onto the bounded queue. Publishing never terminates a call.
     pub fn write(&mut self, value: Value) -> Result<u64> {
         if self.queue_closed {
@@ -780,6 +819,7 @@ impl Port {
                 format!("port '{}' queue is closed", self.id),
             ));
         }
+        self.compact_consumed();
         if self.queue.len() >= self.queue_capacity {
             return Err(SubBerryError::new(
                 ErrorCode::CapacityExceeded,
@@ -1658,7 +1698,7 @@ impl Session {
     /// returns the original [`Receipt`] idempotently; differing fingerprint
     /// returns [`ErrorCode::RequestConflict`].
     pub fn admit(&mut self, req: &AdmitRequest) -> Result<Receipt> {
-        let canonical_bytes = canonical_json_bytes(&req.input);
+        let canonical_bytes = canonical_json_bytes(&req.input)?;
         let input_digest = sha256_hex(&canonical_bytes);
         let fingerprint = req.fingerprint(&input_digest);
 
@@ -2024,6 +2064,20 @@ impl Session {
                 ),
             ));
         }
+        if let Some(ref pid) = parent_call_id {
+            let parent = self.calls.get(pid).ok_or_else(|| {
+                SubBerryError::new(
+                    ErrorCode::LinkageError,
+                    format!("parent call '{pid}' missing before dispatch"),
+                )
+            })?;
+            if parent.is_terminal() || parent.cancellation.is_some() {
+                return Err(SubBerryError::new(
+                    ErrorCode::CallCancelled,
+                    format!("parent call '{pid}' is no longer open before dispatch"),
+                ));
+            }
+        }
         if !self.active || !self.accepting_calls {
             return Err(SubBerryError::new(
                 ErrorCode::SessionInactive,
@@ -2053,6 +2107,23 @@ impl Session {
                 ErrorCode::StateNarrowed,
                 format!("port '{port_id}' stopped accepting calls before dispatch"),
             ));
+        }
+        if port.permissions.explicit_denies.contains(&port.id) {
+            return Err(SubBerryError::new(
+                ErrorCode::PermissionDenied,
+                format!("port '{}' explicitly denies invocation before dispatch", port.id),
+            ));
+        }
+        for denied in &port.permissions.explicit_denies {
+            if perms.bindings.contains(denied) {
+                return Err(SubBerryError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "call '{call_id}' binding '{denied}' is explicitly denied by port '{}' before dispatch",
+                        port.id
+                    ),
+                ));
+            }
         }
         perms.check(&port_id)?;
         // Verify budget chain has not been violated since admission (count=0).
@@ -2085,35 +2156,75 @@ impl Session {
     }
 
     /// Fence a non-terminal call as cancelled or deadline-exceeded.
+    ///
+    /// Idempotent if the call is already cancelled. Clears `waiting_for_input`,
+    /// refunds held call-budget credit when cancelled prior to dispatch
+    /// (`CallPhase::Admitted`), and cascades cancellation to non-terminal,
+    /// uncancelled descendant calls.
     pub fn cancel_call(
         &mut self,
         call_id: &str,
         reason: CancellationReason,
         now_ms: i64,
     ) -> Result<()> {
-        let call = self.calls.get(call_id).ok_or_else(|| {
-            SubBerryError::new(
-                ErrorCode::LinkageError,
-                format!("call '{call_id}' not found"),
-            )
-        })?;
-        if call.is_terminal() {
-            return Err(SubBerryError::new(
-                ErrorCode::InvalidTransition,
-                format!("cannot cancel settled call '{call_id}'"),
-            ));
+        {
+            let call = self.calls.get(call_id).ok_or_else(|| {
+                SubBerryError::new(
+                    ErrorCode::LinkageError,
+                    format!("call '{call_id}' not found"),
+                )
+            })?;
+            if call.is_terminal() {
+                return Err(SubBerryError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("cannot cancel settled call '{call_id}'"),
+                ));
+            }
+            if call.cancellation.is_some() {
+                return Ok(());
+            }
         }
-        let rev = self.revision + 1;
-        self.events.push(Event::CallCancelled {
-            revision: rev,
-            call_id: call_id.to_owned(),
-            reason,
-            timestamp_ms: now_ms,
-        });
-        if let Some(c) = self.calls.get_mut(call_id) {
-            c.cancellation = Some(reason);
+
+        let mut pending = VecDeque::new();
+        pending.push_back(call_id.to_owned());
+
+        while let Some(cid) = pending.pop_front() {
+            let (should_refund, budget_scope_id, children) = {
+                let Some(c) = self.calls.get_mut(&cid) else {
+                    continue;
+                };
+                if c.is_terminal() || c.cancellation.is_some() {
+                    continue;
+                }
+                let refund = c.phase == CallPhase::Admitted;
+                c.cancellation = Some(reason);
+                c.waiting_for_input = false;
+                (refund, c.budget_scope_id.clone(), c.child_call_ids.clone())
+            };
+
+            let rev = self.revision + 1;
+            self.events.push(Event::CallCancelled {
+                revision: rev,
+                call_id: cid,
+                reason,
+                timestamp_ms: now_ms,
+            });
+            self.revision = rev;
+
+            if should_refund {
+                if let Some(parent_scope) = self
+                    .budgets
+                    .get(&budget_scope_id)
+                    .and_then(|b| b.parent_scope_id.clone())
+                {
+                    self.refund_budget_chain(&parent_scope, 1);
+                }
+            }
+
+            for child_id in children {
+                pending.push_back(child_id);
+            }
         }
-        self.revision = rev;
         Ok(())
     }
 
@@ -2505,6 +2616,18 @@ impl Session {
         }
     }
 
+    fn refund_budget_chain(&mut self, scope_id: &str, count: u64) {
+        let mut cursor = Some(scope_id.to_owned());
+        while let Some(sid) = cursor {
+            if let Some(scope) = self.budgets.get_mut(&sid) {
+                scope.used = scope.used.saturating_sub(count);
+                cursor = scope.parent_scope_id.clone();
+            } else {
+                break;
+            }
+        }
+    }
+
     fn check_ancestor_token_budgets(
         &self,
         start_call_id: Option<&str>,
@@ -2688,13 +2811,27 @@ impl Session {
             Event::CallCancelled {
                 call_id, reason, ..
             } => {
-                let call = self.calls.get_mut(call_id).ok_or_else(|| {
-                    SubBerryError::new(
-                        ErrorCode::JournalError,
-                        format!("replay call '{call_id}' missing on cancel"),
-                    )
-                })?;
-                call.cancellation = Some(*reason);
+                let (should_refund, budget_scope_id) = {
+                    let call = self.calls.get_mut(call_id).ok_or_else(|| {
+                        SubBerryError::new(
+                            ErrorCode::JournalError,
+                            format!("replay call '{call_id}' missing on cancel"),
+                        )
+                    })?;
+                    let refund = call.cancellation.is_none() && call.phase == CallPhase::Admitted;
+                    call.cancellation = Some(*reason);
+                    call.waiting_for_input = false;
+                    (refund, call.budget_scope_id.clone())
+                };
+                if should_refund {
+                    if let Some(parent_scope) = self
+                        .budgets
+                        .get(&budget_scope_id)
+                        .and_then(|b| b.parent_scope_id.clone())
+                    {
+                        self.refund_budget_chain(&parent_scope, 1);
+                    }
+                }
             }
             Event::CallSettled {
                 revision,
@@ -3380,10 +3517,10 @@ impl PatternSelection {
 /// `docs/subberry/PATTERNS.md`.
 pub fn select_pattern(hint: &str) -> PatternSelection {
     let h = hint.to_ascii_lowercase();
-    let has = |needle: &str| h.contains(needle);
+    let has = |needle: &str| has_word(&h, needle);
 
     // 1. Overview / explicit comparison / multi-pattern combination.
-    if has("compare ")
+    if has("compare")
         || has("overview")
         || has("which pattern")
         || has("combine patterns")
@@ -3457,8 +3594,12 @@ pub fn select_pattern(hint: &str) -> PatternSelection {
     if has("orchestrator-workers")
         || has("orchestrator workers")
         || has("orchestrator_workers")
-        || (has("orchestrat") && has("worker"))
-        || (has("delegate") && has("specialist"))
+        || ((has("orchestrator")
+            || has("orchestrate")
+            || has("orchestrating")
+            || has("orchestration"))
+            && (has("worker") || has("workers")))
+        || (has("delegate") && (has("specialist") || has("specialists")))
     {
         return PatternSelection::from_pattern(
             PatternId::OrchestratorWorkers,
@@ -3672,10 +3813,25 @@ pub fn select_pattern(hint: &str) -> PatternSelection {
     )
 }
 
-fn has_word(haystack: &str, word: &str) -> bool {
-    haystack
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .any(|tok| tok == word)
+fn has_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -4262,5 +4418,90 @@ mod tests {
             serialized_bytes,
             serialized_bytes / count
         );
+    }
+
+    #[test]
+    fn pattern_router_uses_word_boundaries() {
+        let cases = [
+            ("reactive UI component", PatternId::React),
+            ("apartments and flats", PatternId::Lats),
+            ("critical bug fix", PatternId::Critic),
+            ("troubleshooting steps", PatternId::Routing),
+            ("unparalleled performance", PatternId::Parallelization),
+            ("preview of the document", PatternId::EvaluatorOptimizer),
+            ("compiler optimization pass", PatternId::CodeAct),
+        ];
+        for (input, forbidden) in cases {
+            assert_ne!(
+                select_pattern(input).pattern,
+                forbidden,
+                "input `{input}` must not falsely match {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn port_queue_drains_consumed_messages_past_capacity() {
+        let mut port = Port::new("io", PortKind::IoStream, "stream", true);
+        assert_eq!(port.queue_capacity, DEFAULT_PORT_QUEUE_CAPACITY);
+
+        for i in 1..=200u64 {
+            let pos = port.write(json!({ "seq": i })).expect("write should succeed");
+            assert_eq!(pos, i);
+            let read = port.read_next(i - 1).expect("message should be readable");
+            assert_eq!(read.position, Some(i));
+            assert_eq!(read.value, Some(json!({ "seq": i })));
+            // Also verify explicit drain frees the last slot immediately.
+            assert_eq!(port.drain_read(i), 1);
+        }
+        assert!(port.queue.is_empty());
+        assert_eq!(port.next_position, 201);
+    }
+
+    #[test]
+    fn confirm_dispatch_rechecks_parent_and_port_explicit_denies() {
+        let mut s = base_session();
+        let parent = s
+            .admit(&AdmitRequest::new("parent", "main", "model.chat", json!({}), 1_000))
+            .unwrap();
+        let child = s
+            .admit(
+                &AdmitRequest::new("child", "main", "tool.read", json!({"path": "a"}), 1_001)
+                    .with_parent(&parent.call_id),
+            )
+            .unwrap();
+
+        // Cancel parent -> cascades to child and blocks confirm_dispatch on child.
+        let used_before = s.budgets["root"].used;
+        s.cancel_call(&parent.call_id, CancellationReason::Cancelled, 1_002)
+            .unwrap();
+        // Idempotent second cancel must succeed without double-refunding.
+        let used_after = s.budgets["root"].used;
+        assert!(used_after < used_before);
+        s.cancel_call(&parent.call_id, CancellationReason::Cancelled, 1_003)
+            .unwrap();
+        assert_eq!(s.budgets["root"].used, used_after);
+
+        let err = s.confirm_dispatch(&child.call_id, 1_004).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CallCancelled);
+
+        // Fresh call blocked when port gains an explicit deny before dispatch.
+        let c2 = s
+            .admit(&AdmitRequest::new("c2", "main", "tool.read", json!({"path": "b"}), 1_005))
+            .unwrap();
+        s.ports
+            .get_mut("tool.read")
+            .unwrap()
+            .permissions
+            .explicit_denies
+            .insert("tool.read".to_owned());
+        let deny_err = s.confirm_dispatch(&c2.call_id, 1_006).unwrap_err();
+        assert_eq!(deny_err.code, ErrorCode::PermissionDenied);
+
+        // Replay preserves exact budget and cancellation state.
+        let jsonl = s.to_jsonl().unwrap();
+        let replayed = replay_events(&events_from_jsonl(&jsonl).unwrap()).unwrap();
+        assert_eq!(replayed.budgets, s.budgets);
+        assert_eq!(replayed.calls, s.calls);
     }
 }

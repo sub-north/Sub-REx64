@@ -346,7 +346,7 @@ pub fn pe_tool_definitions() -> Vec<Value> {
         json!({
             "name": "pe_gate_run",
             "title": "PE Gate Run",
-            "description": "Run PE implementation selection on a gate result.json, persist SHA-256 bound artifacts (selection.json, selection_table.inc, gate-summary.json), and optionally run the live MSVC fixture check.",
+            "description": "Evaluate an existing gate result.json (does not invoke Zword/SubNano live benchmarks), persist SHA-256 bound artifacts (selection.json, selection_table.inc, gate-summary.json), and optionally run the live MSVC fixture check.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -747,6 +747,7 @@ pub fn call_pe_tool(name: &str, args: &Value) -> Result<Value, PeToolError> {
                 .map_err(|e| PeToolError::exec(name, format!("{e:#}")))?;
 
             let mut out = json!({
+                "source": "existing_gate_result",
                 "output_dir": out_dir,
                 "gate_passed": gate.passed,
                 "selection": table,
@@ -977,11 +978,12 @@ fn append_journal_line(journal_path: &Path, entry: &PeJobJournalEntry) -> Result
     Ok(())
 }
 
-/// Run the 7-stage PE job recipe using evidence from `gate_result_path`, writing
-/// SHA-256 bound stage artifacts into `<job_dir>/artifacts/`, `state.json`, and
+/// Record the 7-stage PE job recipe from a pre-existing `gate_result_path`
+/// (does not invoke Zword or SubNano live benchmarks), writing SHA-256 bound
+/// stage artifacts into `<job_dir>/artifacts/`, `state.json`, and
 /// `operations.jsonl`.
 ///
-/// Stages executed and persisted:
+/// Stages recorded:
 /// `inspect` -> `freeze_original_vectors` -> `decompile_candidates` ->
 /// `recompile_verify` -> `benchmark` -> `select` -> `deliver`.
 pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJobStatusReport> {
@@ -1014,6 +1016,7 @@ pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJo
     // Stage 1: inspect
     let inspect_payload = json!({
         "stage": "inspect",
+        "source": "existing_gate_result",
         "gate": gate.gate,
         "gate_result_path": gate_path_str,
         "gate_sha256": gate_sha,
@@ -1054,7 +1057,7 @@ pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJo
         .collect();
     let decompile_payload = json!({
         "stage": "decompile_candidates",
-        "origin": "gate_result_evidence",
+        "source": "existing_gate_result",
         "texts_identical": gate.texts_identical,
         "candidate_text_bytes": candidate_texts,
         "gate_sha256": gate_sha,
@@ -1080,7 +1083,7 @@ pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJo
     }
     let verify_payload = json!({
         "stage": "recompile_verify",
-        "origin": "gate_result_evidence",
+        "source": "existing_gate_result",
         "gate_passed": gate.passed,
         "behavior": behavior_summary,
         "gate_sha256": gate_sha,
@@ -1089,7 +1092,7 @@ pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJo
     // Stage 5: benchmark
     let benchmark_payload = json!({
         "stage": "benchmark",
-        "origin": "gate_result_evidence",
+        "source": "existing_gate_result",
         "affinity": gate.affinity,
         "summary": gate.summary,
         "ratios": gate.ratios,
@@ -1099,6 +1102,7 @@ pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJo
     // Stage 6: select
     let select_payload = json!({
         "stage": "select",
+        "source": "existing_gate_result",
         "counts": selection.counts,
         "thresholds": selection.thresholds,
         "functions": selection.functions,
@@ -1109,6 +1113,7 @@ pub fn run_pe_job_recipe(job_dir: &Path, gate_result_path: &Path) -> Result<PeJo
     let bundle = pe_gate::persist_gate_artifacts(&delivered_dir, &gate, &selection)?;
     let deliver_payload = json!({
         "stage": "deliver",
+        "source": "existing_gate_result",
         "delivered_dir": delivered_dir,
         "bundle": bundle,
         "counts": selection.counts,
@@ -1533,6 +1538,55 @@ fn parse_fixture_driver_output(specs: &[FixtureSpec], stdout: &str) -> Vec<Fixtu
         .collect()
 }
 
+/// Static Windows batch script invoked by [`run_msvc_fixture_check`].
+///
+/// All paths are passed via process environment variables rather than interpolated
+/// into the batch text, and `setlocal DisableDelayedExpansion` keeps `!` literal.
+/// `call "%%SUBNANO_VCVARS%%"` safely survives `cmd.exe`'s double-parse of `call`
+/// even when paths contain `&`, `%`, `(`, `)`, `!`, `^`, or spaces.
+const MSVC_FIXTURE_BAT: &str = "@echo off\r\n\
+setlocal DisableDelayedExpansion\r\n\
+call \"%%SUBNANO_VCVARS%%\" >nul\r\n\
+if errorlevel 1 exit /b 10\r\n\
+cl /nologo /LD /O2 /Fe:\"%SUBNANO_DLL%\" /Fo:\"%SUBNANO_DLL_OBJ%\" \"%SUBNANO_FIXTURE_C%\" /link /IMPLIB:\"%SUBNANO_IMPLIB%\" >\"%SUBNANO_DLL_LOG%\" 2>&1\r\n\
+if errorlevel 1 goto :dll_fail\r\n\
+cl /nologo /O2 /Fe:\"%SUBNANO_DRIVER_EXE%\" /Fo:\"%SUBNANO_DRIVER_OBJ%\" \"%SUBNANO_DRIVER_C%\" >\"%SUBNANO_DRIVER_LOG%\" 2>&1\r\n\
+if errorlevel 1 goto :driver_fail\r\n\
+\"%SUBNANO_DRIVER_EXE%\" \"%SUBNANO_DLL%\"\r\n\
+exit /b %ERRORLEVEL%\r\n\
+:dll_fail\r\n\
+type \"%SUBNANO_DLL_LOG%\"\r\n\
+exit /b 11\r\n\
+:driver_fail\r\n\
+type \"%SUBNANO_DRIVER_LOG%\"\r\n\
+exit /b 12\r\n";
+
+/// Validate that a path contains no characters that break Windows batch quoting or
+/// allow line injection (`"`, `\r`, `\n`, `\0`).
+fn validate_bat_path(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy();
+    ensure!(
+        !raw.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '"')),
+        "path contains characters unsafe for Windows batch execution: {raw:?}"
+    );
+    Ok(())
+}
+
+/// Escape a path for safe inclusion inside double quotes in a `.bat` script run
+/// under `setlocal DisableDelayedExpansion`.
+///
+/// Rejects `"`, `\r`, `\n`, and `\0`, doubles `%` to `%%` to prevent environment
+/// variable expansion, and relies on double quotes + `DisableDelayedExpansion` so
+/// `^`, `&`, `|`, `<`, `>`, `!`, `(`, `)`, and spaces stay literal without
+/// corrupting the path with extra carets.
+#[allow(dead_code)]
+fn escape_bat_quoted_path(path: &Path) -> Result<String> {
+    validate_bat_path(path)?;
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('%', "%%");
+    Ok(format!("\"{escaped}\""))
+}
+
 /// Compile `fixture.c` via `vcvars64.bat` + MSVC `cl /nologo /LD /O2` and run a
 /// generated C driver verifying all 6 exports against [`pe_gate::fixture_specs`].
 ///
@@ -1575,36 +1629,48 @@ pub fn run_msvc_fixture_check(
 
     let dll_path = work_dir.join("fixture_original.dll");
     let dll_obj = work_dir.join("fixture_original.obj");
+    let implib_path = work_dir.join("fixture_original.lib");
+    let dll_log = work_dir.join("cl_dll.log");
     let driver_c_path = work_dir.join("fixture_driver.c");
     let driver_obj = work_dir.join("fixture_driver.obj");
     let driver_exe = work_dir.join("fixture_driver.exe");
+    let driver_log = work_dir.join("cl_driver.log");
     let bat_path = work_dir.join("build_and_run.bat");
+
+    for p in [
+        &vcvars,
+        &fixture_c,
+        &dll_path,
+        &dll_obj,
+        &implib_path,
+        &dll_log,
+        &driver_c_path,
+        &driver_obj,
+        &driver_exe,
+        &driver_log,
+        &bat_path,
+    ] {
+        validate_bat_path(p)?;
+    }
 
     fs::write(&driver_c_path, driver_c.as_bytes())
         .with_context(|| format!("write {}", driver_c_path.display()))?;
-
-    let bat_contents = format!(
-        "@echo off\r\n\
-         call \"{vcvars}\" >nul || exit /b 10\r\n\
-         cl /nologo /LD /O2 /Fe:\"{dll}\" /Fo:\"{dll_obj}\" \"{fixture_c}\" /link /IMPLIB:\"{work}\\fixture_original.lib\" >\"{work}\\cl_dll.log\" 2>&1 || (type \"{work}\\cl_dll.log\" & exit /b 11)\r\n\
-         cl /nologo /O2 /Fe:\"{driver_exe}\" /Fo:\"{driver_obj}\" \"{driver_c}\" >\"{work}\\cl_driver.log\" 2>&1 || (type \"{work}\\cl_driver.log\" & exit /b 12)\r\n\
-         \"{driver_exe}\" \"{dll}\"\r\n\
-         exit /b %ERRORLEVEL%\r\n",
-        vcvars = vcvars.display(),
-        dll = dll_path.display(),
-        dll_obj = dll_obj.display(),
-        fixture_c = fixture_c.display(),
-        work = work_dir.display(),
-        driver_exe = driver_exe.display(),
-        driver_obj = driver_obj.display(),
-        driver_c = driver_c_path.display(),
-    );
-    fs::write(&bat_path, bat_contents.as_bytes())
+    fs::write(&bat_path, MSVC_FIXTURE_BAT.as_bytes())
         .with_context(|| format!("write {}", bat_path.display()))?;
 
     let mut cmd = Command::new("cmd.exe");
     cmd.args(["/d", "/c"])
         .arg(&bat_path)
+        .env("SUBNANO_VCVARS", &vcvars)
+        .env("SUBNANO_DLL", &dll_path)
+        .env("SUBNANO_DLL_OBJ", &dll_obj)
+        .env("SUBNANO_FIXTURE_C", &fixture_c)
+        .env("SUBNANO_IMPLIB", &implib_path)
+        .env("SUBNANO_DLL_LOG", &dll_log)
+        .env("SUBNANO_DRIVER_EXE", &driver_exe)
+        .env("SUBNANO_DRIVER_OBJ", &driver_obj)
+        .env("SUBNANO_DRIVER_C", &driver_c_path)
+        .env("SUBNANO_DRIVER_LOG", &driver_log)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1890,6 +1956,7 @@ pub fn run_pe_cli(args: &[String]) -> Result<String> {
             let table = pe_gate::select_implementations(&gate, gate_path_str, &gate_sha, thresholds)?;
             let bundle = pe_gate::persist_gate_artifacts(&out_dir, &gate, &table)?;
             let payload = json!({
+                "source": "existing_gate_result",
                 "output_dir": out_dir,
                 "gate_passed": gate.passed,
                 "counts": table.counts,
@@ -2131,6 +2198,7 @@ mod tests {
             }),
         )
         .expect("pe_gate_run succeeds");
+        assert_eq!(run["source"], "existing_gate_result");
         assert_eq!(run["selection"]["counts"]["original"], 0);
         assert_eq!(run["selection"]["counts"]["rust"], 2);
         assert_eq!(run["selection"]["counts"]["cpp"], 4);
@@ -2246,6 +2314,22 @@ mod tests {
         let job_status = run_pe_cli(&s(&["pe", "job", &job_str])).expect("cli job status");
         let st_val: Value = serde_json::from_str(&job_status).unwrap();
         assert_eq!(st_val["integrity_ok"], true);
+    }
+
+    #[test]
+    fn bat_path_escaping_handles_cmd_metacharacters() {
+        let tricky = Path::new(r"C:\R&D\100% done (v1)\a^b!c|d<e>f\fixture.c");
+        validate_bat_path(tricky).expect("tricky path allowed");
+        assert_eq!(
+            escape_bat_quoted_path(tricky).expect("escaped"),
+            "\"C:\\R&D\\100%% done (v1)\\a^b!c|d<e>f\\fixture.c\""
+        );
+        assert!(validate_bat_path(Path::new("C:\\bad\"quote\\a.c")).is_err());
+        assert!(validate_bat_path(Path::new("C:\\bad\nline\\a.c")).is_err());
+        assert!(validate_bat_path(Path::new("C:\\bad\rline\\a.c")).is_err());
+        assert!(validate_bat_path(Path::new("C:\\bad\0nul\\a.c")).is_err());
+        assert!(MSVC_FIXTURE_BAT.contains("setlocal DisableDelayedExpansion"));
+        assert!(MSVC_FIXTURE_BAT.contains("call \"%%SUBNANO_VCVARS%%\""));
     }
 
     #[test]

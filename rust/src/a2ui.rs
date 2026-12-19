@@ -548,13 +548,12 @@ fn validate_string_or_path(field: &str, value: &StringOrPath) -> Result<(), A2ui
 }
 
 fn validate_iso_timestamp(ts: &str) -> Result<(), A2uiError> {
-    // Minimal RFC 3339 / ISO 8601 date-time structural check without extra deps.
-    if ts.len() < 19 || !ts.contains('T') {
-        return Err(A2uiError::InvalidEnvelope(format!(
-            "invalid ISO 8601 timestamp '{ts}'"
-        )));
-    }
+    // RFC 3339 date-time validation (calendar bounds + required timezone) without extra deps.
+    let err = || A2uiError::InvalidEnvelope(format!("invalid ISO 8601 timestamp '{ts}'"));
     let b = ts.as_bytes();
+    if b.len() < 20 {
+        return Err(err());
+    }
     let digit_positions = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
     if !digit_positions.iter().all(|&i| b[i].is_ascii_digit())
         || b[4] != b'-'
@@ -563,11 +562,70 @@ fn validate_iso_timestamp(ts: &str) -> Result<(), A2uiError> {
         || b[13] != b':'
         || b[16] != b':'
     {
-        return Err(A2uiError::InvalidEnvelope(format!(
-            "invalid ISO 8601 timestamp '{ts}'"
-        )));
+        return Err(err());
     }
-    Ok(())
+    let parse_num = |start: usize, end: usize| -> u32 {
+        b[start..end]
+            .iter()
+            .fold(0u32, |acc, &ch| acc * 10 + u32::from(ch - b'0'))
+    };
+    let year = parse_num(0, 4);
+    let month = parse_num(5, 7);
+    let day = parse_num(8, 10);
+    let hour = parse_num(11, 13);
+    let minute = parse_num(14, 16);
+    let second = parse_num(17, 19);
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return Err(err());
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Err(err()),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(err());
+    }
+
+    let mut pos = 19;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return Err(err());
+        }
+    }
+    match &b[pos..] {
+        [b'Z'] => Ok(()),
+        [sign, h1, h2, b':', m1, m2]
+            if matches!(*sign, b'+' | b'-')
+                && h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit() =>
+        {
+            let tz_hour = u32::from(h1 - b'0') * 10 + u32::from(h2 - b'0');
+            let tz_min = u32::from(m1 - b'0') * 10 + u32::from(m2 - b'0');
+            if tz_hour <= 23 && tz_min <= 59 {
+                Ok(())
+            } else {
+                Err(err())
+            }
+        }
+        _ => Err(err()),
+    }
 }
 
 fn json_type_name(val: &Value) -> &'static str {
@@ -654,6 +712,9 @@ pub enum ButtonVariant {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ActionContextValue {
+    // Keep Array before Path because serde_json allows a 1-element JSON array to deserialize
+    // into a single-field struct (PathBinding) via visit_seq.
+    Array(Vec<String>),
     Path(PathBinding),
     String(String),
     Bool(bool),
@@ -835,6 +896,17 @@ impl Component {
                         match v {
                             ActionContextValue::Path(p) => {
                                 parse_json_pointer(&p.path)?;
+                            }
+                            ActionContextValue::Array(items) => {
+                                if items.len() > MAX_CHOICE_OPTIONS {
+                                    return Err(A2uiError::InvalidEnvelope(format!(
+                                        "action.context array has {} entries (max {MAX_CHOICE_OPTIONS})",
+                                        items.len()
+                                    )));
+                                }
+                                for item in items {
+                                    validate_string_literal("action.context.value", item)?;
+                                }
                             }
                             ActionContextValue::String(s) => {
                                 validate_string_literal("action.context.value", s)?;
@@ -1140,10 +1212,27 @@ pub fn parse_client_message(raw_json: &str) -> Result<ClientMessage, A2uiError> 
             }
             for (k, v) in &payload.context {
                 validate_string_literal("action.context.key", k)?;
-                if let ActionContextValue::String(s) = v {
-                    validate_string_literal("action.context.value", s)?;
-                } else if let ActionContextValue::Path(p) = v {
-                    parse_json_pointer(&p.path)?;
+                match v {
+                    ActionContextValue::String(s) => {
+                        validate_string_literal("action.context.value", s)?;
+                    }
+                    ActionContextValue::Path(p) => {
+                        parse_json_pointer(&p.path)?;
+                    }
+                    ActionContextValue::Array(items) => {
+                        if items.len() > MAX_CHOICE_OPTIONS {
+                            return Err(A2uiError::InvalidEnvelope(format!(
+                                "action.context array has {} entries (max {MAX_CHOICE_OPTIONS})",
+                                items.len()
+                            )));
+                        }
+                        for item in items {
+                            validate_string_literal("action.context.value", item)?;
+                        }
+                    }
+                    ActionContextValue::Bool(_)
+                    | ActionContextValue::Number(_)
+                    | ActionContextValue::Null => {}
                 }
             }
             Ok(ClientMessage::Action(payload))
@@ -1478,6 +1567,43 @@ pub struct A2uiSession {
     total_bytes: usize,
 }
 
+fn server_message_byte_len(msg: &ServerMessage) -> Result<usize, A2uiError> {
+    fn encoded_len<T: Serialize>(val: &T) -> Result<usize, A2uiError> {
+        serde_json::to_vec(val)
+            .map(|b| b.len())
+            .map_err(|e| A2uiError::InvalidJson(e.to_string()))
+    }
+    let len = match msg {
+        ServerMessage::CreateSurface(p) => r#"{"version":"v0.9.1","createSurface":"#
+            .len()
+            .saturating_add(encoded_len(p)?)
+            .saturating_add(1),
+        ServerMessage::UpdateComponents(p) => r#"{"version":"v0.9.1","updateComponents":"#
+            .len()
+            .saturating_add(encoded_len(p)?)
+            .saturating_add(1),
+        ServerMessage::UpdateDataModel(p) => {
+            let mut n = r#"{"version":"v0.9.1","updateDataModel":{"surfaceId":"#
+                .len()
+                .saturating_add(encoded_len(&p.surface_id)?)
+                .saturating_add(r#","path":"#.len())
+                .saturating_add(encoded_len(&p.path)?)
+                .saturating_add(2);
+            if let DataModelUpdateValue::Set(v) = &p.value {
+                n = n
+                    .saturating_add(r#","value":"#.len())
+                    .saturating_add(encoded_len(v)?);
+            }
+            n
+        }
+        ServerMessage::DeleteSurface(p) => r#"{"version":"v0.9.1","deleteSurface":"#
+            .len()
+            .saturating_add(encoded_len(p)?)
+            .saturating_add(1),
+    };
+    Ok(len)
+}
+
 impl A2uiSession {
     pub fn new() -> Self {
         Self::default()
@@ -1525,15 +1651,27 @@ impl A2uiSession {
         Ok(())
     }
 
-    /// Applies an already-parsed `ServerMessage` (still enforces message/component caps).
+    /// Applies an already-parsed `ServerMessage` (still enforces message, byte, and component caps).
     pub fn apply_message(&mut self, msg: ServerMessage) -> Result<(), A2uiError> {
         if self.messages_applied >= MAX_MESSAGES {
             return Err(A2uiError::MessageLimitExceeded {
                 limit: MAX_MESSAGES,
             });
         }
+        let msg_bytes = server_message_byte_len(&msg)?;
+        let next_bytes = self
+            .total_bytes
+            .checked_add(msg_bytes)
+            .unwrap_or(usize::MAX);
+        if next_bytes > MAX_TOTAL_BYTES {
+            return Err(A2uiError::TotalBytesExceeded {
+                attempted: next_bytes,
+                limit: MAX_TOTAL_BYTES,
+            });
+        }
         self.apply_parsed(msg)?;
         self.messages_applied += 1;
+        self.total_bytes = next_bytes;
         Ok(())
     }
 
@@ -3324,5 +3462,111 @@ mod tests {
         assert!(html.contains("pe-1"));
         assert!(html.contains("cfg-1"));
         assert!(html.contains("workstation-01"));
+    }
+
+    #[test]
+    fn config_form_surface_action_roundtrip_with_profile_array() {
+        let mut session = A2uiSession::new();
+        let cfg = config_form_surface("cfg-rt", 12, 16, 4, 6, 25.0);
+        session.apply_all(&cfg).unwrap();
+
+        let raw_action = json!({
+            "version": A2UI_VERSION,
+            "action": {
+                "name": "apply_config",
+                "surfaceId": "cfg-rt",
+                "sourceComponentId": "submit_btn",
+                "timestamp": "2026-12-19T03:00:00Z",
+                "context": {
+                    "max_llm": "12",
+                    "max_scan": "16",
+                    "max_build": "4",
+                    "max_review": "6",
+                    "budget_usd": "25.00",
+                    "profile": ["balanced"],
+                    "require_approval": true
+                }
+            }
+        })
+        .to_string();
+
+        let ClientMessage::Action(act) = parse_client_message(&raw_action).unwrap() else {
+            panic!("expected Action");
+        };
+        assert_eq!(
+            act.context.get("profile"),
+            Some(&ActionContextValue::Array(vec!["balanced".to_owned()]))
+        );
+        assert!(session.validate_action(&act, "apply_config").is_ok());
+
+        // Oversized context array is rejected.
+        let big_arr: Vec<String> = (0..=MAX_CHOICE_OPTIONS).map(|i| format!("v{i}")).collect();
+        let bad_action = json!({
+            "version": A2UI_VERSION,
+            "action": {
+                "name": "apply_config",
+                "surfaceId": "cfg-rt",
+                "sourceComponentId": "submit_btn",
+                "timestamp": "2026-12-19T03:00:00Z",
+                "context": { "profile": big_arr }
+            }
+        })
+        .to_string();
+        assert!(parse_client_message(&bad_action).is_err());
+    }
+
+    #[test]
+    fn validate_iso_timestamp_enforces_calendar_and_timezone_bounds() {
+        for bad in [
+            "9999-99-99T99:99:99",
+            "9999-99-99T99:99:99Z",
+            "2026-00-10T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-02-30T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+            "2026-12-19T24:00:00Z",
+            "2026-12-19T00:60:00Z",
+            "2026-12-19T00:00:60Z",
+            "2026-12-19T00:00:00",
+            "2026-12-19T00:00:00.Z",
+            "2026-12-19T00:00:00+24:00",
+            "2026-12-19T00:00:00-05:60",
+            "2026-12-19T00:00:00UTC",
+        ] {
+            assert!(validate_iso_timestamp(bad).is_err(), "should reject {bad}");
+        }
+        for ok in [
+            "2026-12-19T00:00:00Z",
+            "2024-02-29T23:59:59Z",
+            "2026-12-19T12:30:45.123456Z",
+            "2026-12-19T12:30:45+05:30",
+            "2026-12-19T12:30:45.5-07:00",
+        ] {
+            assert!(validate_iso_timestamp(ok).is_ok(), "should accept {ok}");
+        }
+    }
+
+    #[test]
+    fn apply_message_enforces_max_total_bytes() {
+        let mut session = A2uiSession::new();
+        let create = ServerMessage::CreateSurface(CreateSurfacePayload {
+            surface_id: "bytes-cap".to_owned(),
+            catalog_id: FORMS_CATALOG_ID.to_owned(),
+            theme: None,
+            send_data_model: None,
+        });
+        session.apply_message(create).unwrap();
+        assert!(session.total_bytes() > 0);
+
+        let huge = ServerMessage::UpdateDataModel(UpdateDataModelPayload {
+            surface_id: "bytes-cap".to_owned(),
+            path: "/blob".to_owned(),
+            value: DataModelUpdateValue::Set(Value::String("x".repeat(MAX_TOTAL_BYTES))),
+        });
+        assert!(matches!(
+            session.apply_message(huge),
+            Err(A2uiError::TotalBytesExceeded { .. })
+        ));
     }
 }

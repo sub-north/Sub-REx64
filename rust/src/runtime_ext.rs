@@ -321,7 +321,64 @@ pub fn detect_stale_lock(
     }
 }
 
-/// Remove a lockfile only if [`detect_stale_lock`] confirms it is stale.
+/// Check whether `pid` is currently running using only safe std primitives.
+///
+/// Returns `Some(true)` if confirmed alive, `Some(false)` if confirmed not
+/// running, or `None` if liveness cannot be determined reliably.
+fn is_pid_alive(pid: u32) -> Option<bool> {
+    if pid == std::process::id() {
+        return Some(true);
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let needle = format!("\",\"{pid}\",\"");
+        let found = stdout
+            .lines()
+            .map(str::trim)
+            .any(|line| line.starts_with('"') && line.contains(&needle));
+        Some(found)
+    }
+    #[cfg(not(windows))]
+    {
+        let proc_dir = Path::new("/proc");
+        if proc_dir.is_dir() {
+            return Some(proc_dir.join(pid.to_string()).exists());
+        }
+        let output = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .ok()?;
+        if output.status.success() {
+            return Some(true);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr.contains("no such process") {
+            Some(false)
+        } else if stderr.contains("not permitted") || stderr.contains("permission denied") {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+/// Remove a lockfile only if [`detect_stale_lock`] confirms it is stale, the
+/// recorded PID is not alive, and the lockfile contents have not changed since
+/// inspection (TOCTOU guard).
 ///
 /// Returns `Ok(true)` if a stale lockfile was removed, `Ok(false)` otherwise.
 pub fn reclaim_stale_lock(
@@ -330,10 +387,47 @@ pub fn reclaim_stale_lock(
     now_ms: u64,
 ) -> Result<bool> {
     let path = path.as_ref();
+    let original_raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading advisory lockfile {}", path.display()));
+        }
+    };
+
     let report = detect_stale_lock(path, max_age_ms, now_ms);
     if !report.present || !report.stale {
         return Ok(false);
     }
+
+    if let Some(meta) = report.metadata.as_ref() {
+        match is_pid_alive(meta.pid) {
+            Some(true) => return Ok(false),
+            Some(false) => {}
+            None => {
+                bail!(
+                    "unable to confirm whether lock holder pid {} is alive for {}",
+                    meta.pid,
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Re-verify lockfile contents immediately before removal to guard against TOCTOU.
+    let current_raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("re-verifying advisory lockfile {}", path.display()));
+        }
+    };
+    if current_raw != original_raw {
+        return Ok(false);
+    }
+
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -849,6 +943,14 @@ pub fn git_create_worktree(
     let wt_str = worktree_path
         .to_str()
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", worktree_path.display()))?;
+    ensure!(
+        !wt_str.trim().is_empty(),
+        "worktree path must not be empty"
+    );
+    ensure!(
+        !wt_str.starts_with('-'),
+        "worktree path must not start with '-': {wt_str}"
+    );
 
     let mut args = vec!["worktree", "add", "-b", branch, wt_str];
     if let Some(base) = base_ref {
@@ -898,6 +1000,14 @@ pub fn git_remove_worktree(
     let wt_str = worktree_path
         .to_str()
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", worktree_path.display()))?;
+    ensure!(
+        !wt_str.trim().is_empty(),
+        "worktree path must not be empty"
+    );
+    ensure!(
+        !wt_str.starts_with('-'),
+        "worktree path must not start with '-': {wt_str}"
+    );
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
@@ -1391,5 +1501,46 @@ mod tests {
         assert_eq!(allowed.checks_executed, 0);
         assert!(!allowed.verified_equivalence);
         assert!(allowed.honest_note.contains("NOT verified"));
+    }
+
+    #[test]
+    fn reclaim_stale_lock_refuses_live_pid() {
+        let dir = TempDir::new("live-pid-lock");
+        let lock_path = dir.path.join("live.lock");
+
+        let live_meta = LockMetadata {
+            pid: std::process::id(),
+            owner: "current-process".to_string(),
+            acquired_ms: 1,
+            label: "active".to_string(),
+        };
+        fs::write(&lock_path, serde_json::to_string(&live_meta).unwrap()).unwrap();
+
+        let report = detect_stale_lock(&lock_path, 1_000, 100_000);
+        assert!(report.present);
+        assert!(report.stale);
+        assert!(!reclaim_stale_lock(&lock_path, 1_000, 100_000).unwrap());
+        assert!(lock_path.exists());
+    }
+
+    #[test]
+    fn git_worktree_rejects_dash_prefixed_path() {
+        let dir = TempDir::new("dash-wt");
+        let timeout = Duration::from_secs(5);
+
+        let create_err = git_create_worktree(
+            &dir.path,
+            Path::new("-injected"),
+            "test-branch",
+            None,
+            timeout,
+        )
+        .expect_err("dash-prefixed create path must be rejected");
+        assert!(create_err.to_string().contains("must not start with '-'"));
+
+        let remove_err =
+            git_remove_worktree(&dir.path, Path::new("--force-other"), false, timeout)
+                .expect_err("dash-prefixed remove path must be rejected");
+        assert!(remove_err.to_string().contains("must not start with '-'"));
     }
 }

@@ -624,6 +624,29 @@ pub fn select_implementations_with_labels(
     })
 }
 
+/// Escape a string for safe inclusion inside a C++ double-quoted string literal.
+fn escape_cpp_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                // Always emit fixed-width 3-digit octal so following digits remain unambiguous.
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Render the exact C++ `selection_table.inc` format produced by `subnano/select.py`.
 pub fn render_selection_table_inc(table: &SelectionTable) -> String {
     let mut lines = Vec::with_capacity(table.functions.len() + 4);
@@ -632,7 +655,7 @@ pub fn render_selection_table_inc(table: &SelectionTable) -> String {
     for item in &table.functions {
         lines.push(format!(
             "    {{\"{}\", {}}},",
-            item.function,
+            escape_cpp_string_literal(&item.function),
             item.implementation.c_enum()
         ));
     }
@@ -1753,6 +1776,42 @@ static const SelectionEntry SELECTION[] = {
         assert_eq!(summary.counts.rust, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_selection_table_inc_escapes_cpp_string_literals() {
+        let evil = "a\"b\\c\nd\re\tf\01\x07\x7f";
+        assert_eq!(
+            escape_cpp_string_literal(evil),
+            r#"a\"b\\c\nd\re\tf\0001\007\177"#
+        );
+        let table = SelectionTable {
+            gate: "gate.json".to_string(),
+            gate_sha256: "00".repeat(32),
+            thresholds: SelectionThresholds::default(),
+            labels: SelectionLabels::default(),
+            functions: vec![SelectionDecision {
+                function: "fn\"\\1\n2\x003".to_string(),
+                implementation: CandidateImpl::Rust,
+                reason: "test".to_string(),
+                metrics: None,
+                improvements: None,
+                regressions: None,
+                original_metrics: None,
+                rejected: None,
+            }],
+            counts: SelectionCounts {
+                original: 0,
+                rust: 1,
+                cpp: 0,
+            },
+        };
+        let rendered = render_selection_table_inc(&table);
+        assert!(
+            rendered.contains("    {\"fn\\\"\\\\1\\n2\\0003\", IMPL_RUST},"),
+            "unexpected rendered output:\n{rendered}"
+        );
+        assert!(rendered.contains("    {nullptr, IMPL_ORIGINAL}"));
     }
 
     #[test]
