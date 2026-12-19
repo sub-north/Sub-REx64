@@ -128,6 +128,27 @@ fn timing_json(stability: &StabilityReport) -> Value {
     })
 }
 
+const BASELINE_POLICY_FIELDS: [&str; 18] = [
+    "compare",
+    "stdin",
+    "timeout",
+    "inputs",
+    "role",
+    "capabilities",
+    "test_nodes",
+    "adapts",
+    "runtime",
+    "env_allowlist",
+    "env",
+    "gpus",
+    "network",
+    "sandbox",
+    "scenario",
+    "assets",
+    "caches",
+    "dependencies",
+];
+
 fn baseline_record(check: &CheckDefinition, stability: &StabilityReport, timings: Value) -> Value {
     let first = &stability.first;
     let stdin = match &check.stdin {
@@ -141,6 +162,36 @@ fn baseline_record(check: &CheckDefinition, stability: &StabilityReport, timings
     record.insert("compare".to_string(), json!(check.compare.as_str()));
     record.insert("stdin".to_string(), stdin);
     record.insert("timeout".to_string(), json!(check.timeout));
+    if let Value::Object(serialized) =
+        serde_json::to_value(check).expect("CheckDefinition is JSON-serializable")
+    {
+        for field in [
+            "inputs",
+            "role",
+            "capabilities",
+            "test_nodes",
+            "adapts",
+            "runtime",
+            "env_allowlist",
+            "env",
+            "gpus",
+            "network",
+            "sandbox",
+            "scenario",
+            "assets",
+            "caches",
+            "dependencies",
+        ] {
+            if let Some(value) = serialized.get(field) {
+                let skip_default = (field == "role" && value == "original")
+                    || (field == "capabilities"
+                        && value.as_array().is_some_and(Vec::is_empty));
+                if !skip_default {
+                    record.insert(field.to_string(), value.clone());
+                }
+            }
+        }
+    }
     record.insert("exit_code".to_string(), json!(first.exit_code));
     record.insert("status".to_string(), json!(first.status.as_str()));
     record.insert("stdout_sha256".to_string(), json!(first.stdout_sha256()));
@@ -211,7 +262,7 @@ fn check_from_baseline_record(record: &Value) -> Result<CheckDefinition> {
     let mut definition = Map::new();
     definition.insert("name".to_string(), json!(name));
     definition.insert("argv".to_string(), argv);
-    for field in ["compare", "stdin", "timeout"] {
+    for field in BASELINE_POLICY_FIELDS {
         if let Some(value) = object.get(field).filter(|value| !value.is_null()) {
             definition.insert(field.to_string(), value.clone());
         }
@@ -549,5 +600,95 @@ mod tests {
         let error = verify_document(&root, &wrong_operation, &[])
             .expect_err("wrong operation must fail");
         assert!(error.to_string().contains("check_baseline"));
+    }
+
+    #[test]
+    fn baseline_record_and_check_roundtrip_preserves_all_policy_fields() {
+        let root = temp_dir("policy-roundtrip");
+        let assets_dir = root.join("assets");
+        let caches_dir = root.join("caches");
+        let deps_dir = root.join("deps");
+        fs::create_dir_all(&assets_dir).expect("assets dir");
+        fs::create_dir_all(&caches_dir).expect("caches dir");
+        fs::create_dir_all(&deps_dir).expect("deps dir");
+
+        let full_check = CheckDefinition::from_value(&json!({
+            "name": "full-policy",
+            "argv": ["python", "tests/scenario_demo.py"],
+            "compare": "output",
+            "stdin": "hello\n",
+            "timeout": 45.0,
+            "inputs": ["src/app.py"],
+            "role": "adapted",
+            "capabilities": ["core"],
+            "test_nodes": ["tests/scenario_demo.py::test_ok"],
+            "adapts": "orig-check",
+            "runtime": {
+                "python": true,
+                "modules": ["pkg"],
+                "allowed_roots": ["src"],
+                "forbid_native_modules": ["pkg.native"]
+            },
+            "env_allowlist": ["PATH", "LANG"],
+            "env": {"FOO": "bar"},
+            "gpus": 2,
+            "network": false,
+            "sandbox": "none",
+            "scenario": true,
+            "assets": [assets_dir.to_string_lossy()],
+            "caches": [caches_dir.to_string_lossy()],
+            "dependencies": [
+                {"path": "web/node_modules", "directory": deps_dir.to_string_lossy()}
+            ]
+        }))
+        .expect("valid full policy check");
+
+        let make_run = || RunResult {
+            status: RunStatus::Passed,
+            exit_code: Some(0),
+            duration_seconds: 0.01,
+            output_truncated: false,
+            descendants_held_output: false,
+            stdout: verification::StreamCapture::new(b"ok\n".to_vec()),
+            stderr: verification::StreamCapture::new(Vec::new()),
+            error: None,
+            enforcement_notices: Vec::new(),
+        };
+        let stability = StabilityReport {
+            runs: 1,
+            exit_stable: true,
+            output_stable: true,
+            first: make_run(),
+            repeat: make_run(),
+            repeats: Vec::new(),
+        };
+        let record = baseline_record(&full_check, &stability, json!({"runs_seconds": [0.01], "total_seconds": 0.01}));
+        let restored = check_from_baseline_record(&record).expect("roundtrip restore");
+        assert_eq!(restored, full_check);
+
+        // Ensure every single policy field is present on the serialized baseline record.
+        for field in [
+            "inputs",
+            "role",
+            "capabilities",
+            "test_nodes",
+            "adapts",
+            "runtime",
+            "env_allowlist",
+            "env",
+            "gpus",
+            "network",
+            "sandbox",
+            "scenario",
+            "assets",
+            "caches",
+            "dependencies",
+        ] {
+            assert!(
+                record.get(field).is_some(),
+                "baseline record dropped policy field `{field}`"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

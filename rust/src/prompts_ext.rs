@@ -342,7 +342,7 @@ fn scan_placeholders(text: &str) -> (BTreeSet<String>, Vec<String>) {
                 j += 1;
             }
             if j >= bytes.len() {
-                let preview = &text[i..text.len().min(i + 24)];
+                let preview: String = text[i..].chars().take(24).collect();
                 malformed.push(format!("unclosed placeholder near `{preview}`"));
                 break;
             }
@@ -612,6 +612,35 @@ fn format_entry_text(entry: &PromptEntry) -> String {
     out
 }
 
+fn format_check_report(report: &PromptCheckReport, as_json: bool) -> Result<String> {
+    let rendered = if as_json {
+        serde_json::to_string_pretty(report)?
+    } else if report.ok {
+        format!(
+            "ok: {} prompts across {} roles, 0 issues",
+            report.entry_count,
+            report.roles.len()
+        )
+    } else {
+        let mut lines = vec![format!(
+            "failed: {} prompts, {} issues",
+            report.entry_count,
+            report.issues.len()
+        )];
+        for issue in &report.issues {
+            lines.push(format!(
+                "  [{}] {}: {}",
+                issue.kind, issue.id, issue.message
+            ));
+        }
+        lines.join("\n")
+    };
+    if !report.ok {
+        bail!("{rendered}");
+    }
+    Ok(rendered)
+}
+
 /// CLI dispatcher for extended prompts subcommands:
 /// - `show <id> [--json]`
 /// - `find <query> [--role <r>] [--json]`
@@ -666,28 +695,7 @@ pub fn run_prompts_ext_cli(args: &[String]) -> Result<String> {
         }
         "check" => {
             let report = check_catalog()?;
-            if as_json {
-                Ok(serde_json::to_string_pretty(&report)?)
-            } else if report.ok {
-                Ok(format!(
-                    "ok: {} prompts across {} roles, 0 issues",
-                    report.entry_count,
-                    report.roles.len()
-                ))
-            } else {
-                let mut lines = vec![format!(
-                    "failed: {} prompts, {} issues",
-                    report.entry_count,
-                    report.issues.len()
-                )];
-                for issue in &report.issues {
-                    lines.push(format!(
-                        "  [{}] {}: {}",
-                        issue.kind, issue.id, issue.message
-                    ));
-                }
-                Ok(lines.join("\n"))
-            }
+            format_check_report(&report, as_json)
         }
         "role" => {
             let role = positional_arg(rest, &[])
@@ -913,5 +921,44 @@ mod tests {
         assert!(run_prompts_ext_cli(&args(&["find", "x", "--role"])).is_err());
         assert!(run_prompts_ext_cli(&args(&["role"])).is_err());
         assert!(run_prompts_ext_cli(&args(&[])).is_err());
+    }
+
+    #[test]
+    fn scan_placeholders_handles_multibyte_utf8_unclosed_placeholder() {
+        // Place 3-byte and 4-byte UTF-8 chars right across byte offset i + 24.
+        let text = "prefix ${abcdefghijklmnopqé日本語🚀tail";
+        let (found, malformed) = scan_placeholders(text);
+        assert!(found.is_empty());
+        assert_eq!(malformed.len(), 1);
+        assert!(malformed[0].starts_with("unclosed placeholder near `${"));
+        assert!(malformed[0].contains("é"));
+    }
+
+    #[test]
+    fn failing_check_report_returns_err() {
+        let bad = r#"{
+            "schema_version": 1,
+            "prompts": {
+                "bad.entry": {
+                    "roles": ["author"],
+                    "title": "Bad",
+                    "text": ["uses ${missing}"]
+                }
+            }
+        }"#;
+        let report = check_catalog_json(bad).expect("report parses");
+        assert!(!report.ok);
+
+        let text_err = format_check_report(&report, false)
+            .expect_err("failing text check must return Err");
+        assert!(text_err.to_string().contains("failed: 1 prompts"));
+        assert!(text_err.to_string().contains("undeclared_slot"));
+
+        let json_err = format_check_report(&report, true)
+            .expect_err("failing json check must return Err");
+        let parsed: PromptCheckReport =
+            serde_json::from_str(&json_err.to_string()).expect("error body is valid JSON");
+        assert!(!parsed.ok);
+        assert_eq!(parsed.issues.len(), 1);
     }
 }

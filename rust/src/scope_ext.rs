@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tree_sitter::{Node, Parser};
 
 /// Current schema version for serialized [`StructureIndex`] documents.
@@ -564,12 +567,23 @@ fn walk_ts_node(
 
 /// Replace C-style line/block comments with spaces while preserving newlines
 /// so regex extraction stays accurate and keeps original line numbers.
+///
+/// Correctly skips Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`) and
+/// distinguishes Rust lifetimes (`'a`, `'static`) from character literals.
 fn strip_c_like_comments(source: &str) -> String {
+    strip_c_like_comments_inner(source, false)
+}
+
+fn strip_rust_comments(source: &str) -> String {
+    strip_c_like_comments_inner(source, true)
+}
+
+fn strip_c_like_comments_inner(source: &str, is_rust: bool) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;
     let mut in_block = false;
-    let mut in_string: Option<u8> = None;
+    let mut in_string = false;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -584,7 +598,7 @@ fn strip_c_like_comments(source: &str) -> String {
             }
             continue;
         }
-        if let Some(quote) = in_string {
+        if in_string {
             if b == b'\\' && i + 1 < bytes.len() {
                 let ch = source[i..].chars().next().unwrap_or(' ');
                 out.push(ch);
@@ -599,8 +613,8 @@ fn strip_c_like_comments(source: &str) -> String {
             let ch = source[i..].chars().next().unwrap_or(' ');
             out.push(ch);
             i += ch.len_utf8();
-            if b == quote {
-                in_string = None;
+            if b == b'"' {
+                in_string = false;
             }
             continue;
         }
@@ -617,9 +631,86 @@ fn strip_c_like_comments(source: &str) -> String {
             i += 2;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            in_string = Some(b);
-            out.push(b as char);
+        // Rust raw strings: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        if is_rust && b == b'r' {
+            let prev_is_ident = i > 0 && {
+                let pb = bytes[i - 1];
+                if pb == b'b' || pb == b'c' {
+                    i >= 2 && (bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_')
+                } else {
+                    pb.is_ascii_alphanumeric() || pb == b'_'
+                }
+            };
+            if !prev_is_ident {
+                let mut h = i + 1;
+                while h < bytes.len() && bytes[h] == b'#' {
+                    h += 1;
+                }
+                if h < bytes.len() && bytes[h] == b'"' {
+                    let hashes = h - (i + 1);
+                    out.push_str(&source[i..=h]);
+                    i = h + 1;
+                    while i < bytes.len() {
+                        let ch = source[i..].chars().next().unwrap_or(' ');
+                        out.push(ch);
+                        let is_quote = ch == '"';
+                        i += ch.len_utf8();
+                        if is_quote
+                            && i + hashes <= bytes.len()
+                            && bytes[i..i + hashes].iter().all(|&hb| hb == b'#')
+                        {
+                            for _ in 0..hashes {
+                                out.push('#');
+                            }
+                            i += hashes;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        // Distinguish char literals ('a', '\n', '\'', '\u{...}') from Rust
+        // lifetimes ('a, 'static, 'foo) and C++ digit separators (1'000).
+        if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                out.push('\'');
+                i += 1;
+                // Consume escaped char literal body up to closing single quote.
+                while i < bytes.len() {
+                    let ch = source[i..].chars().next().unwrap_or(' ');
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\\' && i < bytes.len() {
+                        let esc = source[i..].chars().next().unwrap_or(' ');
+                        out.push(esc);
+                        i += esc.len_utf8();
+                    } else if ch == '\'' {
+                        break;
+                    } else if ch == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(ch) = source[i + 1..].chars().next() {
+                let after = i + 1 + ch.len_utf8();
+                if ch != '\n' && ch != '\'' && after < bytes.len() && bytes[after] == b'\'' {
+                    out.push('\'');
+                    out.push(ch);
+                    out.push('\'');
+                    i = after + 1;
+                    continue;
+                }
+            }
+            // Lifetime or stray apostrophe: emit literally without entering quote state.
+            out.push('\'');
             i += 1;
             continue;
         }
@@ -630,30 +721,146 @@ fn strip_c_like_comments(source: &str) -> String {
     out
 }
 
+struct RustRegexes {
+    re_fn: Regex,
+    re_struct: Regex,
+    re_enum: Regex,
+    re_impl: Regex,
+    re_mod_decl: Regex,
+    re_mod_inline: Regex,
+    re_use: Regex,
+    re_const: Regex,
+}
+
+fn rust_regexes() -> Result<&'static RustRegexes> {
+    static RE: OnceLock<RustRegexes> = OnceLock::new();
+    if let Some(cached) = RE.get() {
+        return Ok(cached);
+    }
+    let compiled = RustRegexes {
+        re_fn: Regex::new(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:extern\s+\S+\s+)?(async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+        )?,
+        re_struct: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")?,
+        re_enum: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)")?,
+        re_impl: Regex::new(
+            r"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+        )?,
+        re_mod_decl: Regex::new(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        )?,
+        re_mod_inline: Regex::new(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{",
+        )?,
+        re_use: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);")?,
+        re_const: Regex::new(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:",
+        )?,
+    };
+    Ok(RE.get_or_init(|| compiled))
+}
+
+struct CCppRegexes {
+    re_include: Regex,
+    re_struct: Regex,
+    re_class: Regex,
+    re_enum: Regex,
+    re_ns: Regex,
+    re_fn: Regex,
+}
+
+fn c_cpp_regexes() -> Result<&'static CCppRegexes> {
+    static RE: OnceLock<CCppRegexes> = OnceLock::new();
+    if let Some(cached) = RE.get() {
+        return Ok(cached);
+    }
+    let compiled = CCppRegexes {
+        re_include: Regex::new(r#"^\s*#\s*include\s*([<"])([^>"]+)[>"]"#)?,
+        re_struct: Regex::new(r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b")?,
+        re_class: Regex::new(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b")?,
+        re_enum: Regex::new(
+            r"^\s*(?:typedef\s+)?enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        )?,
+        re_ns: Regex::new(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_:]*)\s*\{?")?,
+        re_fn: Regex::new(
+            r"^\s*(?:(?:static|inline|extern|virtual|constexpr|const|unsigned|signed|struct|class)\s+)*[A-Za-z_][A-Za-z0-9_:*&<>]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{",
+        )?,
+    };
+    Ok(RE.get_or_init(|| compiled))
+}
+
+/// Expand braced Rust `use` paths such as `crate::{foo, bar::Baz, sub::{a, b}}`
+/// into individual flat `use` paths.
+fn expand_rust_use_targets(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Some(open_idx) = trimmed.find('{') else {
+        let no_alias = trimmed.split(" as ").next().unwrap_or(trimmed).trim();
+        let cleaned = no_alias.trim_end_matches("::*").trim_end_matches("::").trim();
+        if cleaned.is_empty() {
+            return Vec::new();
+        }
+        return vec![cleaned.to_string()];
+    };
+    let Some(close_idx) = trimmed.rfind('}') else {
+        return vec![trimmed.to_string()];
+    };
+    if close_idx <= open_idx {
+        return vec![trimmed.to_string()];
+    }
+
+    let prefix = trimmed[..open_idx].trim().trim_end_matches("::").trim();
+    let inner = &trimmed[open_idx + 1..close_idx];
+
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+
+    let mut out = Vec::new();
+    for part in parts {
+        if part.is_empty() || part == "*" {
+            continue;
+        }
+        if part == "self" || part.starts_with("self ") {
+            if !prefix.is_empty() {
+                out.push(prefix.to_string());
+            }
+            continue;
+        }
+        let joined = if prefix.is_empty() {
+            part.to_string()
+        } else {
+            format!("{prefix}::{part}")
+        };
+        out.extend(expand_rust_use_targets(&joined));
+    }
+    out
+}
+
 fn extract_rust(source: &str) -> Result<(Vec<SymbolEntry>, Vec<RawEdge>)> {
-    let cleaned = strip_c_like_comments(source);
-    let re_fn = Regex::new(
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:extern\s+\S+\s+)?(async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
-    )?;
-    let re_struct = Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")?;
-    let re_enum = Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)")?;
-    let re_impl = Regex::new(
-        r"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)",
-    )?;
-    let re_mod_decl =
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")?;
-    let re_mod_inline =
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")?;
-    let re_use = Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);")?;
-    let re_const =
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")?;
+    let cleaned = strip_rust_comments(source);
+    let rx = rust_regexes()?;
 
     let mut symbols = Vec::new();
     let mut edges = Vec::new();
 
     for (idx, line_text) in cleaned.lines().enumerate() {
         let line = idx + 1;
-        if let Some(cap) = re_fn.captures(line_text) {
+        if let Some(cap) = rx.re_fn.captures(line_text) {
             let kind = if cap.get(1).is_some() {
                 SymbolKind::AsyncFunction
             } else {
@@ -665,28 +872,28 @@ fn extract_rust(source: &str) -> Result<(Vec<SymbolEntry>, Vec<RawEdge>)> {
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_struct.captures(line_text) {
+        } else if let Some(cap) = rx.re_struct.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Struct,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_enum.captures(line_text) {
+        } else if let Some(cap) = rx.re_enum.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Enum,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_impl.captures(line_text) {
+        } else if let Some(cap) = rx.re_impl.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Impl,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_mod_decl.captures(line_text) {
+        } else if let Some(cap) = rx.re_mod_decl.captures(line_text) {
             let mod_name = cap[1].to_string();
             symbols.push(SymbolEntry {
                 name: mod_name.clone(),
@@ -701,22 +908,25 @@ fn extract_rust(source: &str) -> Result<(Vec<SymbolEntry>, Vec<RawEdge>)> {
                 py_level: 0,
                 py_names: Vec::new(),
             });
-        } else if let Some(cap) = re_mod_inline.captures(line_text) {
+        } else if let Some(cap) = rx.re_mod_inline.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Module,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_use.captures(line_text) {
-            edges.push(RawEdge {
-                line,
-                kind: "rust_use".to_string(),
-                target_raw: cap[1].trim().to_string(),
-                py_level: 0,
-                py_names: Vec::new(),
-            });
-        } else if let Some(cap) = re_const.captures(line_text) {
+        } else if let Some(cap) = rx.re_use.captures(line_text) {
+            let expanded = expand_rust_use_targets(cap[1].trim());
+            for target in expanded {
+                edges.push(RawEdge {
+                    line,
+                    kind: "rust_use".to_string(),
+                    target_raw: target,
+                    py_level: 0,
+                    py_names: Vec::new(),
+                });
+            }
+        } else if let Some(cap) = rx.re_const.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Const,
@@ -731,21 +941,14 @@ fn extract_rust(source: &str) -> Result<(Vec<SymbolEntry>, Vec<RawEdge>)> {
 
 fn extract_c_cpp(source: &str) -> Result<(Vec<SymbolEntry>, Vec<RawEdge>)> {
     let cleaned = strip_c_like_comments(source);
-    let re_include = Regex::new(r#"^\s*#\s*include\s*([<"])([^>"]+)[>"]"#)?;
-    let re_struct = Regex::new(r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b")?;
-    let re_class = Regex::new(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b")?;
-    let re_enum = Regex::new(r"^\s*(?:typedef\s+)?enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\b")?;
-    let re_ns = Regex::new(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_:]*)\s*\{?")?;
-    let re_fn = Regex::new(
-        r"^\s*(?:(?:static|inline|extern|virtual|constexpr|const|unsigned|signed|struct|class)\s+)*[A-Za-z_][A-Za-z0-9_:*&<>]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{",
-    )?;
+    let rx = c_cpp_regexes()?;
 
     let mut symbols = Vec::new();
     let mut edges = Vec::new();
 
     for (idx, line_text) in cleaned.lines().enumerate() {
         let line = idx + 1;
-        if let Some(cap) = re_include.captures(line_text) {
+        if let Some(cap) = rx.re_include.captures(line_text) {
             let delimiter = &cap[1];
             let target = cap[2].trim().to_string();
             edges.push(RawEdge {
@@ -759,35 +962,35 @@ fn extract_c_cpp(source: &str) -> Result<(Vec<SymbolEntry>, Vec<RawEdge>)> {
                 py_level: 0,
                 py_names: Vec::new(),
             });
-        } else if let Some(cap) = re_struct.captures(line_text) {
+        } else if let Some(cap) = rx.re_struct.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Struct,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_class.captures(line_text) {
+        } else if let Some(cap) = rx.re_class.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Class,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_enum.captures(line_text) {
+        } else if let Some(cap) = rx.re_enum.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Enum,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_ns.captures(line_text) {
+        } else if let Some(cap) = rx.re_ns.captures(line_text) {
             symbols.push(SymbolEntry {
                 name: cap[1].to_string(),
                 kind: SymbolKind::Namespace,
                 line,
                 parent: None,
             });
-        } else if let Some(cap) = re_fn.captures(line_text) {
+        } else if let Some(cap) = rx.re_fn.captures(line_text) {
             let name = &cap[1];
             if !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return") {
                 symbols.push(SymbolEntry {
@@ -934,13 +1137,38 @@ fn resolve_rust_target(
         );
     }
 
-    // rust_use: inspect crate:: / super:: / self:: paths
+    // rust_use: inspect crate:: / super:: / self:: paths (also expand braced imports if called directly)
     let raw = edge.target_raw.trim();
+    if raw.contains('{') {
+        let expanded = expand_rust_use_targets(raw);
+        let mut first_unresolved = None;
+        for single in expanded {
+            let sub_edge = RawEdge {
+                line: edge.line,
+                kind: edge.kind.clone(),
+                target_raw: single,
+                py_level: 0,
+                py_names: Vec::new(),
+            };
+            let (resolved, reason) = resolve_rust_target(source_file, &sub_edge, all_files);
+            if resolved.is_some() {
+                return (resolved, reason);
+            }
+            if first_unresolved.is_none() {
+                first_unresolved = Some(reason);
+            }
+        }
+        return (
+            None,
+            first_unresolved.unwrap_or_else(|| format!("unresolved rust use `{raw}`")),
+        );
+    }
     let trimmed = raw
-        .split('{')
+        .split(" as ")
         .next()
         .unwrap_or(raw)
         .trim()
+        .trim_end_matches("::*")
         .trim_end_matches("::");
     let segments: Vec<&str> = trimmed.split("::").filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
@@ -1199,19 +1427,48 @@ pub fn scope_check_with_index(
     }
 }
 
-/// Save a [`StructureIndex`] as pretty JSON.
+/// Save a [`StructureIndex`] as pretty JSON using atomic temp-file + rename.
 pub fn save_index(index: &StructureIndex, path: impl AsRef<Path>) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let path = path.as_ref();
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating parent directory {}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating parent directory {}", parent.display()))?;
+
     let encoded = serde_json::to_string_pretty(index).context("serializing structure index")?;
-    fs::write(path, encoded)
-        .with_context(|| format!("writing structure index to {}", path.display()))?;
-    Ok(())
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("index.json");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp_path)
+            .with_context(|| format!("creating temp index file {}", tmp_path.display()))?;
+        file.write_all(encoded.as_bytes())
+            .with_context(|| format!("writing temp index file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing temp index file {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "atomically replacing structure index {} with {}",
+                path.display(),
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Load a [`StructureIndex`] from JSON and verify its SHA-256 digest.
@@ -1306,7 +1563,12 @@ pub fn run_scope_ext_cli(args: &[String]) -> Result<String> {
             }
             let index = load_index(index_path)?;
             let report = scope_check_with_index(&index, &kept, &retired);
-            serde_json::to_string_pretty(&report).context("serializing scope check report")
+            let rendered = serde_json::to_string_pretty(&report)
+                .context("serializing scope check report")?;
+            if !report.clean {
+                bail!("{rendered}");
+            }
+            Ok(rendered)
         }
         other => bail!("unknown codegraph subcommand `{other}`; expected `build` or `check`"),
     }
@@ -1557,12 +1819,27 @@ mod tests {
             "--retired".to_string(),
             "py/retired.py".to_string(),
         ];
-        let check_json = run_scope_ext_cli(&check_args).expect("cli check");
+        let check_err = run_scope_ext_cli(&check_args)
+            .expect_err("non-clean codegraph check must return Err");
         let report: ScopeCheckIndexReport =
-            serde_json::from_str(&check_json).expect("parse check json");
+            serde_json::from_str(&check_err.to_string()).expect("parse check json from err");
         assert!(!report.clean);
         assert_eq!(report.violations.len(), 1);
         assert_eq!(report.violations[0].target_file, "py/retired.py");
+
+        let clean_check_args = vec![
+            "codegraph".to_string(),
+            "check".to_string(),
+            index_file.to_string_lossy().into_owned(),
+            "--kept".to_string(),
+            "py/kept.py".to_string(),
+            "--retired".to_string(),
+            "web/old.ts".to_string(),
+        ];
+        let clean_json = run_scope_ext_cli(&clean_check_args).expect("clean check returns Ok");
+        let clean_report: ScopeCheckIndexReport =
+            serde_json::from_str(&clean_json).expect("parse clean report");
+        assert!(clean_report.clean);
 
         // Tampering with index must fail digest verification on load.
         let mut tampered = loaded;
@@ -1570,5 +1847,73 @@ mod tests {
         save_index(&tampered, &index_file).expect("save tampered");
         let err = load_index(&index_file).expect_err("tampered digest must fail");
         assert!(err.to_string().contains("digest mismatch"));
+    }
+
+    #[test]
+    fn rust_extractor_handles_lifetimes_raw_strings_and_comments() {
+        let src = r##"
+pub struct Holder<'a, 'b> {
+    // pub fn fake_inside_comment_after_lifetime() {}
+    pub text: &'a str,
+    pub alt: &'b str,
+}
+pub fn use_raw() {
+    let s = r#"// not a comment /* also not */ "#;
+    let c = '\'';
+    let _ = (s, c);
+}
+/* block comment with ' apostrophe
+pub fn fake_inside_block_comment() {}
+*/
+pub fn after_all<'static>(x: &'static str) -> &'static str { x }
+"##;
+        let (symbols, _edges) = extract_rust(src).expect("extract rust");
+        let names: BTreeSet<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains("Holder"));
+        assert!(names.contains("use_raw"));
+        assert!(names.contains("after_all"));
+        assert!(!names.contains("fake_inside_comment_after_lifetime"));
+        assert!(!names.contains("fake_inside_block_comment"));
+    }
+
+    #[test]
+    fn rust_braced_use_resolves_all_targets() {
+        let dir = TempDir::new("rust-braced-use");
+        dir.write(
+            "src/lib.rs",
+            "use crate::{foo, bar, nested::{baz, qux as q}};\n",
+        );
+        dir.write("src/foo.rs", "pub fn foo() {}\n");
+        dir.write("src/bar.rs", "pub fn bar() {}\n");
+        dir.write("src/nested/mod.rs", "pub mod baz;\npub mod qux;\n");
+        dir.write("src/nested/baz.rs", "pub fn baz() {}\n");
+        dir.write("src/nested/qux.rs", "pub fn qux() {}\n");
+
+        let index = build_structure_index(&dir.path).expect("build index");
+        let resolved_targets: BTreeSet<&str> = index
+            .edges
+            .iter()
+            .filter(|e| e.source_file == "src/lib.rs" && e.kind == "rust_use")
+            .filter_map(|e| e.target_file.as_deref())
+            .collect();
+
+        assert!(resolved_targets.contains("src/foo.rs"), "got {resolved_targets:?}");
+        assert!(resolved_targets.contains("src/bar.rs"), "got {resolved_targets:?}");
+        assert!(
+            resolved_targets.contains("src/nested/baz.rs"),
+            "got {resolved_targets:?}"
+        );
+        assert!(
+            resolved_targets.contains("src/nested/qux.rs"),
+            "got {resolved_targets:?}"
+        );
+
+        let report = scope_check_with_index(
+            &index,
+            &["src/lib.rs".to_string()],
+            &["src/bar.rs".to_string()],
+        );
+        assert!(!report.clean);
+        assert!(report.violations.iter().any(|v| v.target_file == "src/bar.rs"));
     }
 }

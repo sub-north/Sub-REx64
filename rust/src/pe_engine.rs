@@ -21,6 +21,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -593,6 +595,20 @@ enum EvidenceSelector {
     FunctionOrAddress(String),
 }
 
+fn validate_non_flag_arg(kind: &str, value: &str) -> Result<(), PeEngineError> {
+    if value.is_empty() {
+        return Err(PeEngineError::InvalidInput(format!(
+            "{kind} must not be empty"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(PeEngineError::InvalidInput(format!(
+            "{kind} must not start with '-' (refusing potential flag injection): {value:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_evidence_selector(input: &str) -> Result<EvidenceSelector, PeEngineError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -614,6 +630,7 @@ fn parse_evidence_selector(input: &str) -> Result<EvidenceSelector, PeEngineErro
             "zword read-decompilation requires both an address and an artifact ID; pass \"<0xaddr>:<artifact_id>\" or a function name / 0x address".to_string(),
         ));
     }
+    validate_non_flag_arg("evidence selector", trimmed)?;
     Ok(EvidenceSelector::FunctionOrAddress(trimmed.to_string()))
 }
 
@@ -747,6 +764,8 @@ pub struct DecompileSweepResult {
     pub truncated: bool,
     pub decompiled: Vec<DecompileResult>,
     pub failures: Vec<DecompileFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// One extracted string record from `zword strings`.
@@ -823,6 +842,8 @@ pub struct EvidenceBundle {
     pub status: Option<String>,
     pub lines: Vec<DecompileLine>,
     pub diagnostics: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub raw: Value,
 }
 
@@ -1268,23 +1289,30 @@ struct CapturedOutput {
 fn read_bounded<R: Read + Send + 'static>(
     mut reader: R,
     limit: usize,
+    overflow_flag: Arc<AtomicBool>,
 ) -> thread::JoinHandle<io::Result<(Vec<u8>, bool)>> {
     thread::spawn(move || {
         let mut out = Vec::new();
         let mut chunk = [0u8; 8192];
         let mut exceeded = false;
         loop {
-            let n = reader.read(&mut chunk)?;
-            if n == 0 {
-                break;
+            let n = match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if exceeded {
+                // Keep draining into fixed stack buffer to EOF so the child never
+                // deadlocks on a full OS pipe buffer while parent reacts to overflow.
+                continue;
             }
-            if out.len() + n > limit {
+            if n > limit.saturating_sub(out.len()) {
                 let remaining = limit.saturating_sub(out.len());
                 out.extend_from_slice(&chunk[..remaining]);
                 exceeded = true;
-                // Stop accumulating; keep draining would risk OOM/hang only if child blocks,
-                // and caller kills child on exceeded flag once detected.
-                break;
+                overflow_flag.store(true, Ordering::Release);
+                continue;
             }
             out.extend_from_slice(&chunk[..n]);
         }
@@ -1325,14 +1353,34 @@ fn run_bounded_process(
 
     let stdout_pipe = child.stdout.take().expect("stdout piped");
     let stderr_pipe = child.stderr.take().expect("stderr piped");
-    let stdout_handle = read_bounded(stdout_pipe, max_output_bytes);
-    let stderr_handle = read_bounded(stderr_pipe, max_output_bytes);
+    let stdout_overflow = Arc::new(AtomicBool::new(false));
+    let stderr_overflow = Arc::new(AtomicBool::new(false));
+    let stdout_handle = read_bounded(stdout_pipe, max_output_bytes, Arc::clone(&stdout_overflow));
+    let stderr_handle = read_bounded(stderr_pipe, max_output_bytes, Arc::clone(&stderr_overflow));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if stdout_overflow.load(Ordering::Acquire)
+                    || stderr_overflow.load(Ordering::Acquire)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    let stream = if stdout_overflow.load(Ordering::Acquire) {
+                        "stdout"
+                    } else {
+                        "stderr"
+                    };
+                    return Err(PeEngineError::OutputLimitExceeded {
+                        command: cmd_str,
+                        stream,
+                        limit: max_output_bytes,
+                    });
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1522,11 +1570,7 @@ impl PeEngine {
     ) -> Result<DecompileResult, PeEngineError> {
         self.ensure_ready(target)?;
         let func = func.trim();
-        if func.is_empty() {
-            return Err(PeEngineError::InvalidInput(
-                "function name or address must not be empty".to_string(),
-            ));
-        }
+        validate_non_flag_arg("function name or address", func)?;
         let target_sha256 = sha256_file(target)?;
         let target_str = target.to_string_lossy();
         let raw = self.run_json(&args_decompile(&self.config, &target_str, func))?;
@@ -1550,6 +1594,7 @@ impl PeEngine {
         let binary_id = self.import_target(target)?;
 
         // Collect all named PE exports across pages.
+        let mut warnings = Vec::new();
         let mut exports = Vec::new();
         let mut offset = 0usize;
         loop {
@@ -1560,7 +1605,10 @@ impl PeEngine {
                 DEFAULT_PAGE_LIMIT,
             )) {
                 Ok(v) => v,
-                Err(_) => break,
+                Err(e) => {
+                    warnings.push(format!("pe-exports page at offset {offset} failed: {e}"));
+                    break;
+                }
             };
             let (rows, next) = parse_exports_page(&page);
             if rows.is_empty() {
@@ -1575,15 +1623,18 @@ impl PeEngine {
 
         // Collect discovered function inventory (bounded to max_funcs or DEFAULT_PAGE_LIMIT).
         let inv_limit = max_funcs.max(DEFAULT_PAGE_LIMIT);
-        let functions = self
-            .run_json(&args_preview_function_inventory(
-                &self.config,
-                target,
-                0,
-                inv_limit,
-            ))
-            .map(|v| parse_function_inventory(&v))
-            .unwrap_or_default();
+        let functions = match self.run_json(&args_preview_function_inventory(
+            &self.config,
+            target,
+            0,
+            inv_limit,
+        )) {
+            Ok(v) => parse_function_inventory(&v),
+            Err(e) => {
+                warnings.push(format!("preview-function-inventory failed: {e}"));
+                Vec::new()
+            }
+        };
 
         // Build deduplicated target list: prefer named non-forwarded exports first,
         // then fill remaining budget from discovered functions.
@@ -1614,6 +1665,14 @@ impl PeEngine {
         let mut failures = Vec::new();
         let binary_id_str = binary_id.as_str();
         for cand in &candidates {
+            if cand.starts_with('-') {
+                failures.push(DecompileFailure {
+                    target: cand.clone(),
+                    error: "refusing candidate starting with '-' (potential flag injection)"
+                        .to_string(),
+                });
+                continue;
+            }
             match self.run_json(&args_decompile(&self.config, binary_id_str, cand)) {
                 Ok(raw) => decompiled.push(parse_decompile_value(
                     target,
@@ -1638,6 +1697,7 @@ impl PeEngine {
             truncated,
             decompiled,
             failures,
+            warnings,
         })
     }
 
@@ -1649,6 +1709,11 @@ impl PeEngine {
         limit: Option<usize>,
     ) -> Result<StringsResult, PeEngineError> {
         self.ensure_ready(target)?;
+        if let Some(q) = query
+            && !q.is_empty()
+        {
+            validate_non_flag_arg("string query", q)?;
+        }
         let target_sha256 = sha256_file(target)?;
         let lim = limit.unwrap_or(DEFAULT_PAGE_LIMIT);
         let target_str = target.to_string_lossy();
@@ -1669,11 +1734,7 @@ impl PeEngine {
         limit: Option<usize>,
     ) -> Result<FindStringRefsResult, PeEngineError> {
         self.ensure_ready(target)?;
-        if text.is_empty() {
-            return Err(PeEngineError::InvalidInput(
-                "string search text must not be empty".to_string(),
-            ));
-        }
+        validate_non_flag_arg("string search text", text)?;
         let target_sha256 = sha256_file(target)?;
         let lim = limit.unwrap_or(8);
         let target_str = target.to_string_lossy();
@@ -1706,11 +1767,7 @@ impl PeEngine {
     ) -> Result<XrefsResult, PeEngineError> {
         self.ensure_ready(target)?;
         let sym = symbol_or_addr.trim();
-        if sym.is_empty() {
-            return Err(PeEngineError::InvalidInput(
-                "symbol or address must not be empty".to_string(),
-            ));
-        }
+        validate_non_flag_arg("symbol or address", sym)?;
         let target_sha256 = sha256_file(target)?;
         let target_str = target.to_string_lossy();
         let raw = self.run_json(&args_xrefs(&self.config, &target_str, sym, DEFAULT_PAGE_LIMIT))?;
@@ -1746,16 +1803,21 @@ impl PeEngine {
                     0,
                     DEFAULT_PAGE_LIMIT,
                 ))?;
-                let diagnostics = self
-                    .run_json(&args_read_decompilation_diagnostics(
-                        &self.config,
-                        &binary_id,
-                        &address,
-                        &artifact_id,
-                        0,
-                        DEFAULT_PAGE_LIMIT,
-                    ))
-                    .ok();
+                let mut warnings = Vec::new();
+                let diagnostics = match self.run_json(&args_read_decompilation_diagnostics(
+                    &self.config,
+                    &binary_id,
+                    &address,
+                    &artifact_id,
+                    0,
+                    DEFAULT_PAGE_LIMIT,
+                )) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        warnings.push(format!("read-decompilation-diagnostics failed: {e}"));
+                        None
+                    }
+                };
                 let lines = parse_decompile_lines(&raw);
                 Ok(EvidenceBundle {
                     source_sha256,
@@ -1769,6 +1831,7 @@ impl PeEngine {
                     status: raw.get("status").and_then(Value::as_str).map(str::to_string),
                     lines,
                     diagnostics,
+                    warnings,
                     raw,
                 })
             }
@@ -1781,17 +1844,25 @@ impl PeEngine {
                     func.clone(),
                     raw.clone(),
                 );
+                let mut warnings = Vec::new();
                 let diagnostics = match (&dec.binary_id, &dec.address, &dec.artifact_id) {
-                    (Some(bid), Some(addr), Some(art)) => self
-                        .run_json(&args_read_decompilation_diagnostics(
+                    (Some(bid), Some(addr), Some(art)) => {
+                        match self.run_json(&args_read_decompilation_diagnostics(
                             &self.config,
                             bid,
                             addr,
                             art,
                             0,
                             DEFAULT_PAGE_LIMIT,
-                        ))
-                        .ok(),
+                        )) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                warnings
+                                    .push(format!("read-decompilation-diagnostics failed: {e}"));
+                                None
+                            }
+                        }
+                    }
                     _ => None,
                 };
                 Ok(EvidenceBundle {
@@ -1806,6 +1877,7 @@ impl PeEngine {
                     status: dec.status,
                     lines: dec.lines,
                     diagnostics,
+                    warnings,
                     raw,
                 })
             }
@@ -2163,6 +2235,48 @@ mod tests {
         assert_eq!(xr.by_kind.get("call"), Some(&2));
         assert_eq!(xr.partial, vec!["reference_index".to_string()]);
         assert_eq!(xr.total, Some(1));
+    }
+
+    #[test]
+    fn read_bounded_drains_past_limit_without_hanging() {
+        let payload = vec![b'X'; 64 * 1024 + 17];
+        let cursor = io::Cursor::new(payload);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let handle = read_bounded(cursor, 1024, Arc::clone(&overflow));
+        let (buf, exceeded) = handle.join().expect("reader thread").expect("io ok");
+        assert!(exceeded);
+        assert!(overflow.load(Ordering::Acquire));
+        assert_eq!(buf.len(), 1024);
+
+        // Exact fit does not trigger overflow.
+        let exact = io::Cursor::new(vec![b'Y'; 1024]);
+        let overflow_exact = Arc::new(AtomicBool::new(false));
+        let (buf_exact, exceeded_exact) = read_bounded(exact, 1024, Arc::clone(&overflow_exact))
+            .join()
+            .expect("reader thread")
+            .expect("io ok");
+        assert!(!exceeded_exact);
+        assert!(!overflow_exact.load(Ordering::Acquire));
+        assert_eq!(buf_exact.len(), 1024);
+    }
+
+    #[test]
+    fn rejects_leading_dash_flag_injection() {
+        assert!(validate_non_flag_arg("function", "-help").is_err());
+        assert!(validate_non_flag_arg("symbol", "--store").is_err());
+        assert!(validate_non_flag_arg("query", "-").is_err());
+        assert!(validate_non_flag_arg("query", "").is_err());
+        assert!(validate_non_flag_arg("function", "zAdd").is_ok());
+        assert!(validate_non_flag_arg("function", "0x180001000").is_ok());
+
+        assert!(matches!(
+            parse_evidence_selector("--version"),
+            Err(PeEngineError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_evidence_selector("zAdd"),
+            Ok(EvidenceSelector::FunctionOrAddress(s)) if s == "zAdd"
+        ));
     }
 
     #[test]

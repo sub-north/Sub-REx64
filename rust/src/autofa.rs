@@ -278,6 +278,15 @@ fn event_haystack(ev: &TraceEvent) -> String {
     parts.join(" ").to_ascii_lowercase()
 }
 
+fn contains_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == word)
+}
+
 fn contains_any_term<'a>(haystack: &str, terms: &'a [String]) -> Option<&'a str> {
     for term in terms {
         let needle = term.trim().to_ascii_lowercase();
@@ -531,7 +540,8 @@ pub fn preflight_screen(traces: &[RunTrace]) -> PreflightReport {
                 // Pattern 4: Empty stdout pass claim.
                 let claims_pass = is_pass_status(&status_lc)
                     || (is_check_event(ev) && !is_error_status(&status_lc) && ev.exit_code != Some(1))
-                    || msg_lc.contains("pass");
+                    || contains_word(&msg_lc, "pass")
+                    || contains_word(&msg_lc, "passed");
                 let explicit_empty_stdout = ev
                     .metadata
                     .get("stdout")
@@ -882,7 +892,7 @@ pub fn run_detectors(traces: &[RunTrace], detectors: &[FailureDetector]) -> Vec<
 // ---------------------------------------------------------------------------
 
 /// Classifies every failing run (`!trace.passed`) using top-down separation:
-/// `GraderFault` -> `EnvironmentFault` -> `HarnessFault` -> `ModelFault` -> `Unknown`.
+/// `GraderFault` -> `HarnessFault` -> `EnvironmentFault` -> `ModelFault` -> `Unknown`.
 pub fn classify_failures(traces: &[RunTrace]) -> Vec<TaxonomyLabel> {
     const GRADER_TERMS: &[&str] = &[
         "grader",
@@ -1222,6 +1232,11 @@ pub fn analyze_runs(traces: &[RunTrace], extra_detectors: &[FailureDetector]) ->
     let efficiency = compute_efficiency_diff(traces);
 
     let total_runs = traces.len();
+    let failed_run_ids: BTreeSet<&str> = traces
+        .iter()
+        .filter(|t| !t.passed)
+        .map(|t| t.run_id.as_str())
+        .collect();
     let detector_by_id: BTreeMap<&str, &FailureDetector> =
         detectors.iter().map(|d| (d.id.as_str(), d)).collect();
 
@@ -1237,7 +1252,9 @@ pub fn analyze_runs(traces: &[RunTrace], extra_detectors: &[FailureDetector]) ->
             continue;
         };
         for run_id in &finding.affected_runs {
-            covered_failed_runs.insert(run_id.clone());
+            if failed_run_ids.contains(run_id.as_str()) {
+                covered_failed_runs.insert(run_id.clone());
+            }
         }
         let title = det.name.clone();
         let card_id = compute_card_id(&det.id, det.fault_kind, &title);
@@ -1356,16 +1373,25 @@ pub fn analyze_runs(traces: &[RunTrace], extra_detectors: &[FailureDetector]) ->
 /// Deduplicates and merges two slices of `FailureCard` by `card_id`.
 ///
 /// Merged cards union their `affected_runs` and `evidence_lines` (sorted and
-/// deduplicated), take the max `total_runs` (at least `affected_runs.len()`), and
-/// recompute `coverage`. Output is sorted by descending coverage, then `card_id`.
+/// deduplicated). When the two cards represent disjoint run batches (non-empty,
+/// disjoint `affected_runs`), their `total_runs` are summed; when run IDs
+/// overlap, `total_runs` takes the max (always at least `affected_runs.len()`).
+/// Coverage is recomputed from the merged totals, and output is sorted by
+/// descending coverage, then `card_id`.
 pub fn merge_cards(existing: &[FailureCard], incoming: &[FailureCard]) -> Vec<FailureCard> {
     let mut by_id: BTreeMap<String, FailureCard> = BTreeMap::new();
 
     for card in existing.iter().chain(incoming.iter()) {
         match by_id.get_mut(&card.card_id) {
             Some(acc) => {
-                let mut runs: BTreeSet<String> = acc.affected_runs.iter().cloned().collect();
-                runs.extend(card.affected_runs.iter().cloned());
+                let existing_runs: BTreeSet<String> = acc.affected_runs.iter().cloned().collect();
+                let incoming_runs: BTreeSet<String> = card.affected_runs.iter().cloned().collect();
+                let distinct_batches = !existing_runs.is_empty()
+                    && !incoming_runs.is_empty()
+                    && existing_runs.is_disjoint(&incoming_runs);
+
+                let mut runs = existing_runs;
+                runs.extend(incoming_runs);
                 acc.affected_runs = runs.into_iter().collect();
 
                 let mut evidence: BTreeSet<String> = acc.evidence_lines.iter().cloned().collect();
@@ -1377,10 +1403,12 @@ pub fn merge_cards(existing: &[FailureCard], incoming: &[FailureCard]) -> Vec<Fa
                 }
                 acc.evidence_lines = evidence.into_iter().collect();
 
-                acc.total_runs = acc
-                    .total_runs
-                    .max(card.total_runs)
-                    .max(acc.affected_runs.len());
+                let combined_total = if distinct_batches {
+                    acc.total_runs.saturating_add(card.total_runs)
+                } else {
+                    acc.total_runs.max(card.total_runs)
+                };
+                acc.total_runs = combined_total.max(acc.affected_runs.len());
                 acc.coverage = if acc.total_runs == 0 {
                     0.0
                 } else {
@@ -1424,15 +1452,20 @@ pub fn merge_cards(existing: &[FailureCard], incoming: &[FailureCard]) -> Vec<Fa
     merged
 }
 
-/// Writes `cards` as UTF-8 JSONL (one JSON object per line), creating parent
-/// directories if needed.
+/// Writes `cards` as UTF-8 JSONL (one JSON object per line) atomically via
+/// temp file + rename, creating parent directories if needed.
 pub fn save_cards_jsonl(path: &Path, cards: &[FailureCard]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create parent dir {}", parent.display()))?;
-    }
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create parent dir {}", parent.display()))?;
 
     let mut out = String::new();
     for card in cards {
@@ -1442,7 +1475,35 @@ pub fn save_cards_jsonl(path: &Path, cards: &[FailureCard]) -> Result<()> {
         out.push('\n');
     }
 
-    fs::write(path, out).with_context(|| format!("write cards JSONL {}", path.display()))
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cards.jsonl");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp_path)
+            .with_context(|| format!("create temp cards JSONL {}", tmp_path.display()))?;
+        file.write_all(out.as_bytes())
+            .with_context(|| format!("write temp cards JSONL {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temp cards JSONL {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "atomically replace cards JSONL {} with {}",
+                path.display(),
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Loads `FailureCard` entries from a UTF-8 JSONL file, ignoring blank lines.
@@ -2019,5 +2080,99 @@ mod tests {
         assert!(run_autofa_cli(&["nope".to_owned()]).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_empty_stdout_does_not_match_bypass_or_password() {
+        let mut bypass_ev = make_event(1, "exec", "attempt to bypass gate");
+        bypass_ev.status = None;
+        bypass_ev.metadata = serde_json::json!({ "stdout": "" });
+
+        let mut password_ev = make_event(2, "exec", "password prompt timed out");
+        password_ev.status = None;
+        password_ev.metadata = serde_json::json!({ "stdout": "   " });
+
+        let mut pass_ev = make_event(3, "exec", "suite passed");
+        pass_ev.status = None;
+        pass_ev.metadata = serde_json::json!({ "stdout": "" });
+
+        let report = preflight_screen(&[
+            make_trace("r-bypass", true, vec![bypass_ev]),
+            make_trace("r-password", true, vec![password_ev]),
+            make_trace("r-pass", true, vec![pass_ev]),
+        ]);
+
+        let empty_pass_runs: BTreeSet<&str> = report
+            .flags
+            .iter()
+            .filter(|f| f.code == "EMPTY_STDOUT_PASS_CLAIM")
+            .map(|f| f.run_id.as_str())
+            .collect();
+        assert!(!empty_pass_runs.contains("r-bypass"));
+        assert!(!empty_pass_runs.contains("r-password"));
+        assert!(empty_pass_runs.contains("r-pass"));
+    }
+
+    #[test]
+    fn analyze_runs_covered_failed_runs_excludes_passing_runs() {
+        // Passing run matches det.timeout; failing run has no matching detector signature.
+        let passing = make_trace(
+            "r-pass-timeout",
+            true,
+            vec![
+                make_event(1, "check", "tests passed"),
+                make_event(2, "exec", "retry after transient timeout succeeded"),
+            ],
+        );
+        let failing_unknown = make_trace(
+            "r-fail-unknown",
+            false,
+            vec![make_event(1, "assistant", "stopped unexpectedly")],
+        );
+        let report = analyze_runs(&[passing, failing_unknown], &[]);
+        assert!(
+            report
+                .cards
+                .iter()
+                .any(|c| c.detector_id == "unclassified"
+                    && c.affected_runs == vec!["r-fail-unknown"])
+        );
+    }
+
+    #[test]
+    fn merge_cards_sums_total_runs_for_distinct_batches() {
+        let card_a = FailureCard {
+            card_id: "abc".to_owned(),
+            detector_id: "det.timeout".to_owned(),
+            fault_kind: FaultKind::HarnessFault,
+            title: "Timeout".to_owned(),
+            summary: "batch a".to_owned(),
+            affected_runs: vec!["a-1".to_owned()],
+            total_runs: 10,
+            coverage: 0.1,
+            evidence_lines: vec!["a-1#1 timed out".to_owned()],
+        };
+        let card_b = FailureCard {
+            card_id: "abc".to_owned(),
+            detector_id: "det.timeout".to_owned(),
+            fault_kind: FaultKind::HarnessFault,
+            title: "Timeout".to_owned(),
+            summary: "batch b".to_owned(),
+            affected_runs: vec!["b-1".to_owned()],
+            total_runs: 10,
+            coverage: 0.1,
+            evidence_lines: vec!["b-1#1 timed out".to_owned()],
+        };
+
+        let merged = merge_cards(&[card_a.clone()], &[card_b]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].affected_runs, vec!["a-1", "b-1"]);
+        assert_eq!(merged[0].total_runs, 20);
+        assert!((merged[0].coverage - 0.1).abs() < 1e-9);
+
+        // Re-merging overlapping batch must not double-count total_runs.
+        let overlapped = merge_cards(&[card_a.clone()], &[card_a]);
+        assert_eq!(overlapped[0].total_runs, 10);
+        assert!((overlapped[0].coverage - 0.1).abs() < 1e-9);
     }
 }

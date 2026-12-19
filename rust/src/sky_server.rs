@@ -2,7 +2,7 @@
 //! with a toggleable A2UI `v0.9.1` generative UI dock attached directly to the sky canvas.
 //!
 //! Serves `/`, `/detail`, `/api/run`, `/api/plan`, `/api/catalog`, `/api/graph`, `/api/a2ui`,
-//! and allowlisted static assets from `rust/assets`. Zero external crates, zero `unsafe`, zero Python.
+//! and allowlisted static assets from `rust/assets`. Uses workspace crates only (zero Python/JS runtime, zero unsafe).
 
 use crate::a2ui::{
     A2uiSession, BudgetStatus, HarnessSnapshot, LaneUsage, PcStats, RoleStatus, StageStatus,
@@ -39,6 +39,7 @@ const ALLOWED_ASSETS: &[(&str, &str)] = &[
     ("execution.js", "application/javascript; charset=utf-8"),
     ("understanding-graph.js", "application/javascript; charset=utf-8"),
     ("run-progress.js", "application/javascript; charset=utf-8"),
+    ("run-graph.js", "application/javascript; charset=utf-8"),
     ("run-sky.js", "application/javascript; charset=utf-8"),
     ("run-overview.js", "application/javascript; charset=utf-8"),
     ("report.js", "application/javascript; charset=utf-8"),
@@ -47,6 +48,7 @@ const ALLOWED_ASSETS: &[(&str, &str)] = &[
     ("function-tree.js", "application/javascript; charset=utf-8"),
     ("viewer.js", "application/javascript; charset=utf-8"),
     ("trajectory.js", "application/javascript; charset=utf-8"),
+    ("theme-fonts-LICENSE.txt", "text/plain; charset=utf-8"),
     ("workflow.json", "application/json; charset=utf-8"),
 ];
 
@@ -198,7 +200,7 @@ fn build_plan_payload(plan_path: Option<&Path>) -> Result<Value> {
             Some("internal") => Value::String("internal".to_string()),
             _ => Value::Null,
         };
-        caps.push(json!({
+        let mut entry = json!({
             "id": id,
             "label": item.get("label").and_then(Value::as_str).unwrap_or(id),
             "parent": parent,
@@ -210,7 +212,14 @@ fn build_plan_payload(plan_path: Option<&Path>) -> Result<Value> {
             "tokens": tokens,
             "interface": iface,
             "interface_total": iface.len(),
-        }));
+        });
+        if let Some(kept) = item.get("kept")
+            && !kept.is_null()
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("kept".to_string(), kept.clone());
+        }
+        caps.push(entry);
     }
 
     let relations = plan
@@ -580,7 +589,7 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
         lanes.static_scan,
         lanes.heavy_build,
         lanes.reviewer,
-        25.0,
+        snapshot.budget.limit_usd,
     ) {
         let _ = session.apply(&line);
     }
@@ -821,20 +830,44 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
         if (dm.fault_kind || dm.card_id) {{
           inner += `<div class="rex-kv" style="margin-bottom:6px"><span>Card</span><span>${{esc(dm.card_id || sf.surfaceId)}}</span><span>Fault</span><span>${{esc(dm.fault_kind || 'unknown')}}</span></div>`;
         }}
+        if (dm.title) {{
+          inner += `<div style="color:#ddd6fe;font-weight:600;margin-bottom:4px">${{esc(dm.title)}}</div>`;
+        }}
         if (dm.summary) inner += `<div>${{esc(dm.summary)}}</div>`;
-        if (Array.isArray(dm.evidence_lines) && dm.evidence_lines.length) {{
-          inner += `<pre class="rex-pre">${{esc(dm.evidence_lines.join('\n'))}}</pre>`;
+        if (dm.evidence && typeof dm.evidence === 'object') {{
+          const evLines = Object.values(dm.evidence);
+          if (evLines.length) {{
+            inner += `<pre class="rex-pre">${{esc(evLines.join('\n'))}}</pre>`;
+          }}
         }}
-        if (dm.binary_name) inner += `<div class="rex-kv" style="margin-top:6px"><span>Binary</span><span>${{esc(dm.binary_name)}}</span></div>`;
-        if (Array.isArray(dm.exports) && dm.exports.length) {{
-          inner += `<div style="margin-top:6px">` + dm.exports.map(e => `<span class="rex-pill">${{esc(e)}}</span>`).join('') + `</div>`;
+        if (typeof dm.exports === 'string' && dm.exports) {{
+          inner += `<div style="margin-top:6px"><div style="color:#9ca3af;font-size:11px;margin-bottom:2px">Exports</div>` +
+            dm.exports.split('\n').filter(Boolean).map(e => `<span class="rex-pill">${{esc(e)}}</span>`).join('') +
+            `</div>`;
         }}
-        if (Array.isArray(dm.functions) && dm.functions.length) {{
-          inner += `<div class="rex-kv" style="margin-top:6px">` + dm.functions.map(f => `<span>${{esc(f.function)}}</span><span>${{esc(f.winner)}} (${{f.wall_ms ? Number(f.wall_ms).toFixed(2) + ' ms' : 'n/a'}})</span>`).join('') + `</div>`;
+        if (dm.counts && typeof dm.counts === 'object') {{
+          inner += `<div style="margin-top:6px">` +
+            Object.values(dm.counts).map(v => `<span class="rex-pill">${{esc(v)}}</span>`).join('') +
+            `</div>`;
         }}
-        if (dm.decompile_snippet) inner += `<pre class="rex-pre">${{esc(dm.decompile_snippet)}}</pre>`;
-        if (dm.max_llm !== undefined) {{
-          inner += `<div class="rex-kv"><span>LLM</span><span>${{esc(dm.max_llm)}}</span><span>Scan</span><span>${{esc(dm.max_scan)}}</span><span>Build</span><span>${{esc(dm.max_build)}}</span><span>Review</span><span>${{esc(dm.max_review)}}</span></div>`;
+        if (dm.rows && typeof dm.rows === 'object') {{
+          const rowVals = Object.values(dm.rows);
+          if (rowVals.length) {{
+            inner += `<div class="rex-kv" style="margin-top:6px">` +
+              rowVals.map(r => `<span>${{esc(r.name)}}</span><span>${{esc(r.winner)}}${{r.metrics ? ' (' + esc(r.metrics) + ')' : ''}}</span>`).join('') +
+              `</div>`;
+          }}
+        }}
+        if (typeof dm.decompile === 'string' && dm.decompile) {{
+          inner += `<pre class="rex-pre">${{esc(dm.decompile)}}</pre>`;
+        }}
+        if (typeof dm.xrefs === 'string' && dm.xrefs) {{
+          inner += `<div style="margin-top:6px"><div style="color:#9ca3af;font-size:11px;margin-bottom:2px">Cross-References</div><pre class="rex-pre">${{esc(dm.xrefs)}}</pre></div>`;
+        }}
+        if (dm.config && typeof dm.config === 'object') {{
+          const c = dm.config;
+          const profile = Array.isArray(c.profile) ? c.profile.join(', ') : (c.profile ?? '');
+          inner += `<div class="rex-kv"><span>LLM</span><span>${{esc(c.max_llm)}}</span><span>Scan</span><span>${{esc(c.max_scan)}}</span><span>Build</span><span>${{esc(c.max_build)}}</span><span>Review</span><span>${{esc(c.max_review)}}</span><span>Budget</span><span>$${{esc(c.budget_usd)}}</span><span>Profile</span><span>${{esc(profile)}}</span></div>`;
         }}
         inner += `</div>`;
         parts.push(inner);
@@ -1326,5 +1359,163 @@ mod tests {
         s.read_to_string(&mut resp).expect("read");
         assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "{resp}");
         srv.join().expect("join");
+    }
+
+    #[test]
+    fn serves_detail_assets_preserves_kept_and_matches_dock_schema() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-schema-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let plan_path = tmp.join("plan.json");
+        let zword_path = tmp.join("zword.json");
+        let gate_path = tmp.join("gate.json");
+        let cards_path = tmp.join("cards.jsonl");
+
+        fs::write(
+            &plan_path,
+            r#"{"name":"T","capabilities":[{"id":"keep_me","label":"Keep","parent":null,"files":["a.rs"],"kept":{"state":"whole","reason":"vendor"}}]}"#,
+        )
+        .expect("plan");
+        fs::write(
+            &zword_path,
+            r#"{"binary_name":"sample.dll","summary":"1 export","exports":["sub_1000"],"decompile_snippet":"void sub_1000() {}","xrefs":["0x1000->0x2000"]}"#,
+        )
+        .expect("zword");
+        fs::write(
+            &gate_path,
+            r#"{"functions":[{"name":"foo","winner":"rust","wall_ms":1.5}]}"#,
+        )
+        .expect("gate");
+        fs::write(
+            &cards_path,
+            r#"{"card_id":"card-1","fault_kind":"HarnessFault","summary":"boom","evidence_lines":["ev line 1"]}"#,
+        )
+        .expect("cards");
+
+        let cfg = SkyServerConfig {
+            assets_dir,
+            plan_path: Some(plan_path),
+            zword_path: Some(zword_path),
+            gate_path: Some(gate_path),
+            cards_path: Some(cards_path),
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_request(stream, &st);
+                }
+            }
+        });
+
+        // 1. /run-graph.js and /theme-fonts-LICENSE.txt return 200 OK
+        for asset in ["/run-graph.js", "/theme-fonts-LICENSE.txt"] {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            write!(s, "GET {asset} HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).expect("read");
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{asset}: {resp}");
+        }
+
+        // 2. /api/plan preserves kept metadata
+        let mut s = TcpStream::connect(addr).expect("connect");
+        write!(s, "GET /api/plan HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+        let mut resp_plan = String::new();
+        s.read_to_string(&mut resp_plan).expect("read");
+        let pv: Value = serde_json::from_str(resp_plan.split("\r\n\r\n").nth(1).unwrap_or(""))
+            .expect("plan json");
+        assert_eq!(pv["capabilities"][0]["kept"]["state"], "whole");
+        assert_eq!(pv["capabilities"][0]["kept"]["reason"], "vendor");
+
+        // 3. /api/a2ui surfaces match exact keys read by injected dock JS, and budget matches snapshot
+        let mut s = TcpStream::connect(addr).expect("connect");
+        write!(s, "GET /api/a2ui HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+        let mut resp_a2ui = String::new();
+        s.read_to_string(&mut resp_a2ui).expect("read");
+        let av: Value = serde_json::from_str(resp_a2ui.split("\r\n\r\n").nth(1).unwrap_or(""))
+            .expect("a2ui json");
+        let limit_usd = av["snapshot"]["budget"]["limit_usd"].as_f64().expect("limit_usd");
+        let surfaces = av["surfaces"].as_array().expect("surfaces");
+
+        let find_dm = |id: &str| -> &Value {
+            &surfaces
+                .iter()
+                .find(|sf| sf["surfaceId"] == id)
+                .unwrap_or_else(|| panic!("missing surface {id}"))["dataModel"]
+        };
+
+        let cfg_dm = find_dm("rex64-config");
+        assert!(cfg_dm["config"].is_object());
+        for key in ["max_llm", "max_scan", "max_build", "max_review", "budget_usd", "profile"] {
+            assert!(cfg_dm["config"].get(key).is_some(), "missing config.{key}");
+        }
+        assert_eq!(cfg_dm["config"]["budget_usd"], format!("{limit_usd:.2}"));
+
+        let z_dm = find_dm("zword-target");
+        for key in ["title", "summary", "exports", "decompile", "xrefs"] {
+            assert!(z_dm.get(key).and_then(Value::as_str).is_some(), "zword.{key} must be string");
+        }
+
+        let pe_dm = find_dm("pe-gate-live");
+        assert!(pe_dm["title"].is_string());
+        assert!(pe_dm["counts"].is_object());
+        let pe_row = pe_dm["rows"].as_object().expect("rows object").values().next().expect("row");
+        for key in ["name", "winner", "metrics"] {
+            assert!(pe_row.get(key).is_some(), "missing rows.*.{key}");
+        }
+
+        let card_dm = find_dm("autofa-card-0");
+        for key in ["card_id", "fault_kind", "summary"] {
+            assert!(card_dm.get(key).and_then(Value::as_str).is_some(), "card.{key} must be string");
+        }
+        assert!(card_dm["evidence"].is_object());
+
+        for needle in [
+            "dm.config",
+            "c.max_llm",
+            "c.max_scan",
+            "c.max_build",
+            "c.max_review",
+            "c.budget_usd",
+            "c.profile",
+            "dm.title",
+            "dm.summary",
+            "dm.exports",
+            "dm.decompile",
+            "dm.xrefs",
+            "dm.counts",
+            "dm.rows",
+            "r.name",
+            "r.winner",
+            "r.metrics",
+            "dm.card_id",
+            "dm.fault_kind",
+            "dm.evidence",
+        ] {
+            assert!(state.index_html.contains(needle), "dock JS missing {needle}");
+        }
+        for stale in [
+            "dm.max_llm",
+            "dm.binary_name",
+            "dm.decompile_snippet",
+            "dm.functions",
+            "dm.evidence_lines",
+        ] {
+            assert!(!state.index_html.contains(stale), "dock JS still uses stale {stale}");
+        }
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

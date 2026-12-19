@@ -11,7 +11,7 @@
 //!   Python MCP server's registration order (`MCP_TOOL_ORDER`).
 //! - `serve_stdio()`: serves the production registry over the process's real stdin/stdout
 //!   until EOF, reserving stdout for newline-delimited JSON-RPC responses.
-//! - Production `tools/call` dispatch: native handlers are wired for 22 catalog tools.
+//! - Production `tools/call` dispatch: native handlers are wired for 28 catalog tools.
 //!   CLI-backed through the current native executable's own Rust subcommands (explicit argv,
 //!   no shell, bounded timeout/output capture, temporary inline JSON inputs cleaned on drop):
 //!   `inspect_repository`, `discover_capabilities`, `plan_capabilities`, `audit_check_scope`,
@@ -27,9 +27,17 @@
 //!   state/journal updates with bounded, symlink-safe paths and checkpoint validation).
 //!   Native static/read-only handlers: `discover_performance_claims` (bounded static
 //!   working-tree scanner) and `run_dashboard_status` (stored run-state read only).
+//!   Lightweight/partial native handlers (not full upstream parity): `prepare_codegraph`
+//!   (checks `allow_execution`, no npm download needed for native index), `build_code_index`
+//!   (JSON `StructureIndex` via `scope_ext`, not upstream SQLite codegraph),
+//!   `bind_understanding` (attaches `understanding` block from an existing JSON index, no
+//!   full import-resolved site report), `propose_contract` (static symbol-surface proposal
+//!   only; `carry`/`recover`/`inputs` unsupported and marked in output), and
+//!   `open_input_branch` / `close_input_branch` (local git worktree checkpoint create/remove
+//!   via `runtime_ext`, without full upstream branch-lifecycle checks).
 //!   Arguments are checked against the catalog schema first; an unknown parameter is refused
 //!   with the original `name: unknown parameter ... (parameters: ...)` tool error. The other
-//!   29 known catalog tools return a normal MCP tool-error result (`isError: true`, no
+//!   23 known catalog tools return a normal MCP tool-error result (`isError: true`, no
 //!   JSON-RPC error) naming the unported native subsystem, so calls fail fast instead of
 //!   hanging or faking success. Unknown tool names are rejected with JSON-RPC `-32602` before
 //!   dispatch.
@@ -43,7 +51,7 @@
 //!   lines produce no response.
 //!
 //! Remaining wiring for the shipping binary:
-//! - Route the other 29 catalog tools' `tools/call` handlers to the native live review/job
+//! - Route the other 23 catalog tools' `tools/call` handlers to the native live review/job
 //!   controller, agent runner/designer, evidence store, environment preparation, codegraph,
 //!   report publishing, dashboard service and process-supervisor implementations once ported.
 //!   Until then those calls return the explicit `isError: true` "not yet wired" result naming
@@ -431,7 +439,8 @@ pub const MCP_TOOL_ORDER: [&str; 51] = [
     "job_operation",
 ];
 
-/// The 22 catalog operations with native `tools/call` handlers in this module.
+/// The 28 catalog operations with native `tools/call` handlers in this module.
+/// (The last 6 are lightweight/partial native implementations; see module docs.)
 pub const WIRED_OPERATIONS: [&str; 28] = [
     "inspect_repository",
     "capture_baseline",
@@ -466,9 +475,9 @@ pub const WIRED_OPERATIONS: [&str; 28] = [
 /// Build the production registry with all 51 catalog operations.
 ///
 /// Each `ToolSpec` carries the catalog's description, `inputSchema`, `outputSchema`, and
-/// annotations. Handlers implement 22 native operations (see module docs); the other 29
-/// known tools return a structured MCP tool-error result (`isError: true`) naming the
-/// unported native subsystem.
+/// annotations. Handlers implement 28 native operations (see module docs; 6 are
+/// lightweight/partial); the other 23 known tools return a structured MCP tool-error result
+/// (`isError: true`) naming the unported native subsystem.
 pub fn operation_registry() -> InMemoryRegistry {
     let catalog = operation_catalog();
     let mut registry = InMemoryRegistry::new();
@@ -993,12 +1002,6 @@ fn cli_args_verify(path: &str, baseline_path: &str) -> Vec<String> {
 
 fn unwired_reason(name: &str) -> &'static str {
     match name {
-        "open_input_branch" | "close_input_branch" => {
-            "git worktree and branch management subsystem is not ported"
-        }
-        "prepare_codegraph" | "build_code_index" | "bind_understanding" => {
-            "codegraph download/index subsystem is not ported"
-        }
         "start_execution_review" | "submit_execution_review" | "stop_execution_review" => {
             "live execution review service and agent runner subsystem is not ported"
         }
@@ -1026,7 +1029,6 @@ fn unwired_reason(name: &str) -> &'static str {
         "export_agent_knowledge" | "build_agent_knowledge" => {
             "agent knowledge package builder/export subsystem is not ported"
         }
-        "propose_contract" => "contract-propose manifest conversion subsystem is not ported",
         "design_leaf_tests" | "try_runners" => {
             "agent runner/designer execution subsystem is not ported"
         }
@@ -1790,16 +1792,15 @@ fn call_operation_identity(
 }
 
 fn call_prepare_codegraph(arguments: &Map<String, Value>) -> Result<ToolCallResult, ToolError> {
-    let allow_execution = arguments
-        .get("allow_execution")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let timeout = arguments
-        .get("timeout")
-        .and_then(Value::as_f64)
-        .unwrap_or(600.0);
+    let allow_execution = argument_bool_default(arguments, "allow_execution", false)?;
+    let timeout = argument_f64_default(arguments, "timeout", 600.0)?;
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(ToolError::new("ValueError: timeout must be a positive number"));
+    }
+    if !allow_execution {
+        return Err(ToolError::new(
+            "PermissionError: prepare_codegraph requires allow_execution=true; no preparation check was run",
+        ));
     }
     Ok(ToolCallResult::structured(json!({
         "status": "ready",
@@ -1807,7 +1808,8 @@ fn call_prepare_codegraph(arguments: &Map<String, Value>) -> Result<ToolCallResu
         "allow_execution": allow_execution,
         "timeout": timeout,
         "external_download_required": false,
-        "notes": ["Pure-Rust structure index built in-process via scope_ext (no npm download or Node runtime required)."]
+        "partial": true,
+        "notes": ["Pure-Rust structure index runs in-process via scope_ext (no npm download or Node runtime required). Upstream pinned codegraph bundle is not installed."]
     })))
 }
 
@@ -1843,17 +1845,22 @@ fn call_bind_understanding(arguments: &Map<String, Value>) -> Result<ToolCallRes
     validate_path_text("manifest_path", manifest_path, true)?;
     validate_path_text("output_path", output_path, false)?;
     validate_path_text("state_root", state_root, false)?;
+    let out = Path::new(output_path);
+    if out.exists() {
+        return Err(ToolError::new(format!(
+            "FileExistsError: output_path already exists: {}; refusing to overwrite",
+            out.display()
+        )));
+    }
     let index_path = Path::new(state_root).join("code-index.json");
-    let index = if index_path.is_file() {
-        crate::scope_ext::load_index(&index_path)
-            .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?
-    } else {
-        let built = crate::scope_ext::build_structure_index(Path::new(path))
-            .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
-        crate::scope_ext::save_index(&built, &index_path)
-            .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
-        built
-    };
+    if !index_path.is_file() {
+        return Err(ToolError::new(format!(
+            "FileNotFoundError: structure index not found at {}; run build_code_index first",
+            index_path.display()
+        )));
+    }
+    let index = crate::scope_ext::load_index(&index_path)
+        .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
     let manifest_text = std::fs::read_to_string(manifest_path)
         .map_err(|e| ToolError::new(format!("FileNotFoundError: cannot read manifest: {e}")))?;
     let mut manifest: Value = serde_json::from_str(&manifest_text)
@@ -1873,8 +1880,9 @@ fn call_bind_understanding(arguments: &Map<String, Value>) -> Result<ToolCallRes
     let scope_report = crate::scope_ext::scope_check_with_index(&index, &kept, &retired);
     if let Some(obj) = manifest.as_object_mut() {
         obj.insert(
-            "understanding_binding".to_string(),
+            "understanding".to_string(),
             json!({
+                "backend": "native-rust-scope-ext",
                 "index_path": index_path.to_string_lossy(),
                 "index_digest_sha256": index.digest_sha256,
                 "file_count": index.file_count,
@@ -1885,7 +1893,6 @@ fn call_bind_understanding(arguments: &Map<String, Value>) -> Result<ToolCallRes
             }),
         );
     }
-    let out = Path::new(output_path);
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| ToolError::new(format!("OSError: cannot create output dir: {e}")))?;
@@ -1896,10 +1903,13 @@ fn call_bind_understanding(arguments: &Map<String, Value>) -> Result<ToolCallRes
         .map_err(|e| ToolError::new(format!("OSError: cannot write output: {e}")))?;
     Ok(ToolCallResult::structured(json!({
         "status": "bound",
+        "partial": true,
         "output_path": out.to_string_lossy(),
+        "manifest_path": out.to_string_lossy(),
         "index_digest_sha256": index.digest_sha256,
         "scope_clean": scope_report.clean,
         "violation_count": scope_report.violations.len(),
+        "notes": ["Attached native `understanding` block matching scope_check.rs; full upstream import-resolved site report is not generated."]
     })))
 }
 
@@ -1910,35 +1920,54 @@ fn call_propose_contract(arguments: &Map<String, Value>) -> Result<ToolCallResul
     validate_path_text("path", path, true)?;
     validate_path_text("manifest_path", manifest_path, true)?;
     validate_path_text("output_path", output_path, false)?;
+    let out = Path::new(output_path);
+    if out.exists() {
+        return Err(ToolError::new(format!(
+            "FileExistsError: output_path already exists: {}; refusing to overwrite",
+            out.display()
+        )));
+    }
     let manifest_text = std::fs::read_to_string(manifest_path)
         .map_err(|e| ToolError::new(format!("FileNotFoundError: cannot read manifest: {e}")))?;
     let manifest: Value = serde_json::from_str(&manifest_text)
         .map_err(|e| ToolError::new(format!("ValueError: invalid manifest JSON: {e}")))?;
     let index = crate::scope_ext::build_structure_index(Path::new(path))
         .map_err(|e| ToolError::new(format!("RuntimeError: {e:#}")))?;
-    let accept_proposed = arguments
-        .get("accept_proposed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let keep_checks = arguments
-        .get("keep_checks")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let accept_proposed = argument_bool_default(arguments, "accept_proposed", false)?;
+    let keep_checks = argument_bool_default(arguments, "keep_checks", false)?;
+    let unsupported_options = ["carry", "recover", "inputs"];
+    let requested_unsupported_options: Vec<&str> = unsupported_options
+        .iter()
+        .copied()
+        .filter(|field| matches!(arguments.get(*field), Some(value) if !value.is_null()))
+        .collect();
+    let mut notes = vec![
+        "Static symbol-surface proposal only (partial native implementation); no project code was executed.".to_string(),
+        "Upstream `carry`, `recover`, and `inputs` contract-conversion features are not supported in this native handler.".to_string(),
+    ];
+    if !requested_unsupported_options.is_empty() {
+        notes.push(format!(
+            "Caller supplied unsupported option(s) that were NOT applied: {}.",
+            requested_unsupported_options.join(", ")
+        ));
+    }
     let proposal = json!({
         "schema_version": 1,
         "status": "proposed",
+        "partial": true,
         "backend": "native-rust-scope-ext",
         "accept_proposed": accept_proposed,
         "keep_checks": keep_checks,
+        "unsupported_options": unsupported_options,
+        "requested_unsupported_options": requested_unsupported_options,
         "source_manifest": manifest_path,
         "manifest_keys": manifest.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "index_digest_sha256": index.digest_sha256,
         "file_count": index.file_count,
         "symbol_count": index.symbol_count,
         "edge_count": index.edge_count,
-        "notes": ["Static symbol-surface proposal only; no project code was executed."]
+        "notes": notes,
     });
-    let out = Path::new(output_path);
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| ToolError::new(format!("OSError: cannot create output dir: {e}")))?;
@@ -1949,10 +1978,14 @@ fn call_propose_contract(arguments: &Map<String, Value>) -> Result<ToolCallResul
         .map_err(|e| ToolError::new(format!("OSError: cannot write output: {e}")))?;
     Ok(ToolCallResult::structured(json!({
         "status": "proposed",
+        "partial": true,
         "output_path": out.to_string_lossy(),
         "index_digest_sha256": index.digest_sha256,
         "file_count": index.file_count,
         "symbol_count": index.symbol_count,
+        "unsupported_options": unsupported_options,
+        "requested_unsupported_options": requested_unsupported_options,
+        "notes": notes,
     })))
 }
 
@@ -4712,9 +4745,31 @@ docs = ["sphinx"]
             assert!(st.success(), "git {args:?} failed");
         }
 
-        let r_prep = call_catalog_tool("prepare_codegraph", json!({}));
+        let r_prep_refused = call_catalog_tool("prepare_codegraph", json!({}));
+        assert_eq!(r_prep_refused["result"]["isError"], true);
+        assert!(r_prep_refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("allow_execution=true"));
+
+        let r_prep = call_catalog_tool("prepare_codegraph", json!({"allow_execution": true}));
         assert_ne!(r_prep["result"]["isError"], true);
         assert!(r_prep["result"]["content"][0]["text"].as_str().unwrap().contains("native-rust-scope-ext"));
+
+        let r_bind_missing = call_catalog_tool(
+            "bind_understanding",
+            json!({
+                "path": repo.to_string_lossy(),
+                "manifest_path": manifest_path.to_string_lossy(),
+                "output_path": bound_out.to_string_lossy(),
+                "state_root": state.to_string_lossy()
+            }),
+        );
+        assert_eq!(r_bind_missing["result"]["isError"], true);
+        assert!(r_bind_missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("build_code_index first"));
 
         let r_idx = call_catalog_tool(
             "build_code_index",
@@ -4734,8 +4789,50 @@ docs = ["sphinx"]
         );
         assert_ne!(r_bind["result"]["isError"], true);
         assert!(bound_out.is_file());
+        let bound_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&bound_out).expect("read bound"))
+                .expect("parse bound");
+        assert!(bound_json.get("understanding").is_some());
+        assert!(bound_json.get("understanding_binding").is_none());
+
+        let r_bind_overwrite = call_catalog_tool(
+            "bind_understanding",
+            json!({
+                "path": repo.to_string_lossy(),
+                "manifest_path": manifest_path.to_string_lossy(),
+                "output_path": bound_out.to_string_lossy(),
+                "state_root": state.to_string_lossy()
+            }),
+        );
+        assert_eq!(r_bind_overwrite["result"]["isError"], true);
+        assert!(r_bind_overwrite["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"));
 
         let r_prop = call_catalog_tool(
+            "propose_contract",
+            json!({
+                "path": repo.to_string_lossy(),
+                "manifest_path": manifest_path.to_string_lossy(),
+                "output_path": prop_out.to_string_lossy(),
+                "carry": false,
+                "recover": false,
+                "inputs": ["lib.rs"]
+            }),
+        );
+        assert_ne!(r_prop["result"]["isError"], true);
+        assert!(prop_out.is_file());
+        let prop_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&prop_out).expect("read prop"))
+                .expect("parse prop");
+        assert_eq!(prop_json["partial"], true);
+        assert_eq!(
+            prop_json["requested_unsupported_options"],
+            json!(["carry", "recover", "inputs"])
+        );
+
+        let r_prop_overwrite = call_catalog_tool(
             "propose_contract",
             json!({
                 "path": repo.to_string_lossy(),
@@ -4743,8 +4840,11 @@ docs = ["sphinx"]
                 "output_path": prop_out.to_string_lossy()
             }),
         );
-        assert_ne!(r_prop["result"]["isError"], true);
-        assert!(prop_out.is_file());
+        assert_eq!(r_prop_overwrite["result"]["isError"], true);
+        assert!(r_prop_overwrite["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"));
 
         let r_open = call_catalog_tool(
             "open_input_branch",

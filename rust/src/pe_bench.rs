@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,10 +23,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::pe_gate::{
-    ArtifactBundle, BehaviorEntry, BinaryInfo, FixtureArgValue, FixtureSpec, FunctionEvidence,
-    GateResult, PerFunctionSummary, SelectionTable, SelectionThresholds, SummaryGroup,
-    TotalSummary, discover_vcvars64, fixture_specs, persist_gate_artifacts,
-    render_selection_table_inc, select_implementations, sha256_bytes, sha256_file,
+    ArtifactBundle, BehaviorEntry, BinaryInfo, CandidateImpl, FixtureArgValue, FixtureSpec,
+    FunctionEvidence, GateResult, PerFunctionSummary, SelectionCounts, SelectionTable,
+    SelectionThresholds, SummaryGroup, TotalSummary, discover_vcvars64, fixture_specs,
+    persist_gate_artifacts, render_selection_table_inc, select_implementations, sha256_bytes,
+    sha256_file,
 };
 
 pub const LABEL_ORIGINAL: &str = "Original Zword";
@@ -37,7 +38,9 @@ pub const LABEL_ULTRA: &str = "SubNano Ultra";
 pub const DEFAULT_ZWORD_BIN: &str = r"C:\Users\G4mer\Desktop\RE\zword\bin\zword.exe";
 
 const GATE_NAME: &str = "windows-x64-pe-recompile-and-compare";
-const DECOMPILE_BUDGET_MS: &str = "600000";
+const DECOMPILE_BUDGET_MS: u64 = 600_000;
+const JOB_TIMEOUT_MS: u64 = DECOMPILE_BUDGET_MS + 30_000;
+const STDERR_TAIL_BYTES: usize = 8192;
 
 static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -230,12 +233,19 @@ static void append_quoted_arg(wchar_t **buf, size_t *len, size_t *cap, const wch
 }
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc < 4) {
-        fwprintf(stderr, L"usage: job_runner <pin_cpu:0|1> <stdout_file> <binary> [args...]\n");
+    if (argc < 6) {
+        fwprintf(stderr, L"usage: job_runner <pin_cpu:0|1> <stdout_file> <stderr_file> <timeout_ms> <binary> [args...]\n");
         return 2;
     }
     int pin_cpu = _wtoi(argv[1]);
     const wchar_t *stdout_path = argv[2];
+    const wchar_t *stderr_path = argv[3];
+    unsigned long timeout_ul = wcstoul(argv[4], NULL, 10);
+    if (timeout_ul == 0 || timeout_ul >= 0xFFFFFFFFUL) {
+        fprintf(stderr, "invalid timeout_ms: must be in 1..4294967294\n");
+        return 2;
+    }
+    DWORD timeout_ms = (DWORD)timeout_ul;
 
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (!job) {
@@ -267,8 +277,8 @@ int wmain(int argc, wchar_t **argv) {
 
     wchar_t *cmdline = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 3; i < argc; ++i) {
-        if (i > 3) append_ch(&cmdline, &cmdlen, &cmdcap, L' ');
+    for (int i = 5; i < argc; ++i) {
+        if (i > 5) append_ch(&cmdline, &cmdlen, &cmdcap, L' ');
         append_quoted_arg(&cmdline, &cmdlen, &cmdcap, argv[i]);
     }
 
@@ -281,8 +291,8 @@ int wmain(int argc, wchar_t **argv) {
                                &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     HANDLE h_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    HANDLE h_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h_err = CreateFileW(stderr_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h_out == INVALID_HANDLE_VALUE || h_in == INVALID_HANDLE_VALUE || h_err == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "CreateFileW stdio redirect failed: %lu\n", GetLastError());
         if (h_out != INVALID_HANDLE_VALUE) CloseHandle(h_out);
@@ -330,7 +340,7 @@ int wmain(int argc, wchar_t **argv) {
     }
 
     ResumeThread(pi.hThread);
-    DWORD wait_rc = WaitForSingleObject(pi.hProcess, 180000);
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
     QueryPerformanceCounter(&t1);
 
     if (wait_rc == WAIT_TIMEOUT) {
@@ -338,7 +348,7 @@ int wmain(int argc, wchar_t **argv) {
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         CloseHandle(h_out); CloseHandle(h_in); CloseHandle(h_err);
         CloseHandle(job);
-        fprintf(stderr, "child timed out after 180s\n");
+        fprintf(stderr, "child timed out after %lu ms\n", (unsigned long)timeout_ms);
         return 9;
     }
 
@@ -950,6 +960,7 @@ fn check_behavior_for_binary(
     let mut rows = Vec::with_capacity(specs.len());
     let mut text_hashes = BTreeMap::new();
 
+    let budget_arg = DECOMPILE_BUDGET_MS.to_string();
     for spec in specs {
         let store = next_store_dir(&cfg.zword_store, "behav")?;
         let output = Command::new(binary)
@@ -960,7 +971,7 @@ fn check_behavior_for_binary(
                 "--text",
                 "--no-pdb",
                 "--budget-ms",
-                DECOMPILE_BUDGET_MS,
+                &budget_arg,
                 "--store",
                 &store.display().to_string(),
             ])
@@ -1063,6 +1074,31 @@ fn check_behavior_for_binary(
     Ok((rows, text_hashes))
 }
 
+fn read_stderr_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = len > max_bytes as u64;
+    if truncated {
+        let start = len.saturating_sub(max_bytes as u64);
+        let _ = file.seek(SeekFrom::Start(start));
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf).trim().to_string();
+    if text.is_empty() {
+        return text;
+    }
+    if truncated {
+        format!("...[truncated, showing last {} bytes]\n{text}", buf.len())
+    } else {
+        text
+    }
+}
+
 fn measure_many(
     cfg: &BenchConfig,
     tc: &BuiltToolchain,
@@ -1078,6 +1114,8 @@ fn measure_many(
     }
     let mut observed_affinity: Option<u64> = None;
     let pin_flag = if cfg.pin_cpu { "1" } else { "0" };
+    let budget_arg = DECOMPILE_BUDGET_MS.to_string();
+    let timeout_arg = JOB_TIMEOUT_MS.to_string();
 
     for spec in specs {
         let mut per_label: BTreeMap<String, FunctionSamples> = binaries
@@ -1097,10 +1135,17 @@ fn measure_many(
                     std::process::id(),
                     spec.name
                 ));
+                let err_file = tc.tmp_dir.join(format!(
+                    "stderr-{}-{}-{trial}-{pos_idx}.txt",
+                    std::process::id(),
+                    spec.name
+                ));
                 let jr_output = Command::new(&tc.job_runner)
                     .args([
                         pin_flag,
                         &out_file.display().to_string(),
+                        &err_file.display().to_string(),
+                        &timeout_arg,
                         &binary.display().to_string(),
                         "decompile",
                         &tc.fixture_dll.display().to_string(),
@@ -1108,7 +1153,7 @@ fn measure_many(
                         "--text",
                         "--no-pdb",
                         "--budget-ms",
-                        DECOMPILE_BUDGET_MS,
+                        &budget_arg,
                         "--store",
                         &store.display().to_string(),
                     ])
@@ -1118,28 +1163,55 @@ fn measure_many(
                     })?;
                 let _ = fs::remove_dir_all(&store);
 
+                let child_stderr = read_stderr_tail(&err_file, STDERR_TAIL_BYTES);
                 if !jr_output.status.success() {
                     let _ = fs::remove_file(&out_file);
+                    let _ = fs::remove_file(&err_file);
                     let stderr = String::from_utf8_lossy(&jr_output.stderr);
+                    let child_note = if child_stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nchild stderr:\n{child_stderr}")
+                    };
                     bail!(
-                        "job_runner failed for {label} on {} (status={}): {stderr}",
+                        "job_runner failed for {label} on {} (status={}): {stderr}{child_note}",
                         spec.name,
                         jr_output.status
                     );
                 }
 
                 let json_line = String::from_utf8_lossy(&jr_output.stdout);
-                let parsed: JobRunnerOutput = serde_json::from_str(json_line.trim())
-                    .with_context(|| format!("parsing job_runner JSON: {json_line}"))?;
+                let parsed: JobRunnerOutput = match serde_json::from_str(json_line.trim()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = fs::remove_file(&out_file);
+                        let _ = fs::remove_file(&err_file);
+                        let child_note = if child_stderr.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nchild stderr:\n{child_stderr}")
+                        };
+                        return Err(anyhow!(err)).with_context(|| {
+                            format!("parsing job_runner JSON: {json_line}{child_note}")
+                        });
+                    }
+                };
                 let stdout_sha256 = sha256_file(&out_file).unwrap_or_default();
                 let _ = fs::remove_file(&out_file);
+                let _ = fs::remove_file(&err_file);
 
-                ensure!(
-                    parsed.returncode == 0,
-                    "{label} returned non-zero exit code {} on {}",
-                    parsed.returncode,
-                    spec.name
-                );
+                if parsed.returncode != 0 {
+                    let child_note = if child_stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nchild stderr:\n{child_stderr}")
+                    };
+                    bail!(
+                        "{label} returned non-zero exit code {} on {}{child_note}",
+                        parsed.returncode,
+                        spec.name
+                    );
+                }
 
                 if observed_affinity.is_none() && parsed.affinity != 0 {
                     observed_affinity = Some(parsed.affinity);
@@ -1376,6 +1448,125 @@ fn execute_gate_pass(
     })
 }
 
+fn unescape_cpp_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(d) if d.is_ascii_digit() && d <= '7' => {
+                let mut val = d.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    if let Some(&nd) = chars.peek()
+                        && nd.is_ascii_digit()
+                        && nd <= '7'
+                    {
+                        val = val * 8 + nd.to_digit(8).unwrap_or(0);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(c) = char::from_u32(val) {
+                    out.push(c);
+                }
+            }
+            Some('u') => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(&hc) = chars.peek()
+                        && hc.is_ascii_hexdigit()
+                    {
+                        hex.push(hc);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok(val) = u32::from_str_radix(&hex, 16)
+                    && let Some(c) = char::from_u32(val)
+                {
+                    out.push(c);
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn parse_selection_table_inc(inc_text: &str) -> BTreeMap<String, CandidateImpl> {
+    let mut map = BTreeMap::new();
+    for line in inc_text.lines() {
+        let trimmed = line.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("{\"")
+            .and_then(|s| s.strip_suffix("},"))
+        else {
+            continue;
+        };
+        let Some((escaped_name, impl_part)) = inner.rsplit_once("\",") else {
+            continue;
+        };
+        let impl_kind = match impl_part.trim() {
+            "IMPL_ORIGINAL" => CandidateImpl::Original,
+            "IMPL_RUST" => CandidateImpl::Rust,
+            "IMPL_CPP" => CandidateImpl::Cpp,
+            _ => continue,
+        };
+        let name = unescape_cpp_string_literal(escaped_name);
+        map.insert(name, impl_kind);
+    }
+    map
+}
+
+fn build_rollback_selection(
+    base: &SelectionTable,
+    restored_table_inc: &str,
+    reason: &str,
+) -> SelectionTable {
+    let restored_map = parse_selection_table_inc(restored_table_inc);
+    let functions: Vec<_> = base
+        .functions
+        .iter()
+        .map(|decision| {
+            let restored_impl = restored_map
+                .get(&decision.function)
+                .copied()
+                .unwrap_or(CandidateImpl::Original);
+            if restored_impl == decision.implementation {
+                decision.clone()
+            } else {
+                let mut updated = decision.clone();
+                updated.implementation = restored_impl;
+                updated.reason = reason.to_string();
+                updated.metrics = None;
+                updated.improvements = None;
+                updated.regressions = None;
+                updated
+            }
+        })
+        .collect();
+    let counts = SelectionCounts::from_decisions(&functions);
+    SelectionTable {
+        gate: base.gate.clone(),
+        gate_sha256: base.gate_sha256.clone(),
+        thresholds: base.thresholds,
+        labels: base.labels.clone(),
+        functions,
+        counts,
+    }
+}
+
 /// Run the full live 4-way Windows x86-64 PE recompile-and-benchmark pipeline.
 pub fn run_four_way_gate(cfg: &BenchConfig) -> Result<FourWayReport> {
     let tc = prepare_toolchain(cfg)?;
@@ -1428,6 +1619,7 @@ pub fn run_four_way_gate(cfg: &BenchConfig) -> Result<FourWayReport> {
     ];
     let mut final_pass = execute_gate_pass(cfg, &tc, &specs, &baseline, &four_way_bins, "four-way")?;
     let mut rollback_performed = false;
+    let mut effective_selection = selection;
 
     if !final_pass.gate.passed {
         rollback_performed = true;
@@ -1438,9 +1630,15 @@ pub fn run_four_way_gate(cfg: &BenchConfig) -> Result<FourWayReport> {
             ORIGINAL_ONLY_TABLE_INC.to_string()
         };
         fs::write(&selection_table_inc, rollback_table.as_bytes())?;
+        effective_selection = build_rollback_selection(
+            &effective_selection,
+            &rollback_table,
+            "rolled back after four-way gate failed",
+        );
         let rollback_json = serde_json::json!({
             "trigger": "four-way gate failed",
             "selection_restored": true,
+            "restored_counts": effective_selection.counts,
             "previous_result": results_dir.join("result.json").display().to_string(),
         });
         fs::write(
@@ -1455,7 +1653,7 @@ pub fn run_four_way_gate(cfg: &BenchConfig) -> Result<FourWayReport> {
     let result_str = serde_json::to_string_pretty(&final_pass.gate)?;
     fs::write(&result_json, result_str.as_bytes())?;
 
-    let artifacts = persist_gate_artifacts(&results_dir, &final_pass.gate, &selection)?;
+    let artifacts = persist_gate_artifacts(&results_dir, &final_pass.gate, &effective_selection)?;
 
     Ok(FourWayReport {
         fixture_dll: tc.fixture_dll,
@@ -1467,7 +1665,7 @@ pub fn run_four_way_gate(cfg: &BenchConfig) -> Result<FourWayReport> {
         behavior_passed: final_pass.behavior_passed,
         medians: final_pass.gate.summary,
         ratios: final_pass.ratios,
-        selection,
+        selection: effective_selection,
         artifacts,
         samples: final_pass.samples,
         result_json,
@@ -1679,6 +1877,83 @@ mod tests {
         assert!((pf.median_cpu_s - 0.015).abs() < 1e-12);
         assert!((pf.max_peak_job_mib - 4.5).abs() < 1e-12);
         assert!((pf.median_processes.unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rollback_selection_matches_restored_table() {
+        let base = SelectionTable {
+            gate: "evidence.json".to_string(),
+            gate_sha256: "11".repeat(32),
+            thresholds: SelectionThresholds::default(),
+            labels: crate::pe_gate::SelectionLabels::default(),
+            functions: vec![
+                crate::pe_gate::SelectionDecision {
+                    function: "zAdd".to_string(),
+                    implementation: CandidateImpl::Rust,
+                    reason: "fastest verified candidate".to_string(),
+                    metrics: Some(crate::pe_gate::CandidateMetrics {
+                        wall_s: 0.1,
+                        cpu_s: 0.1,
+                        peak_mib: 4.0,
+                    }),
+                    improvements: None,
+                    regressions: None,
+                    original_metrics: Some(crate::pe_gate::CandidateMetrics {
+                        wall_s: 0.5,
+                        cpu_s: 0.5,
+                        peak_mib: 8.0,
+                    }),
+                    rejected: None,
+                },
+                crate::pe_gate::SelectionDecision {
+                    function: "zMix".to_string(),
+                    implementation: CandidateImpl::Cpp,
+                    reason: "fastest verified candidate".to_string(),
+                    metrics: Some(crate::pe_gate::CandidateMetrics {
+                        wall_s: 0.2,
+                        cpu_s: 0.2,
+                        peak_mib: 5.0,
+                    }),
+                    improvements: None,
+                    regressions: None,
+                    original_metrics: None,
+                    rejected: None,
+                },
+            ],
+            counts: SelectionCounts {
+                original: 0,
+                rust: 1,
+                cpp: 1,
+            },
+        };
+
+        // Original-only fallback table rolls every function back to Original.
+        let orig_only = build_rollback_selection(&base, ORIGINAL_ONLY_TABLE_INC, "rolled back");
+        assert_eq!(orig_only.counts, SelectionCounts { original: 2, rust: 0, cpp: 0 });
+        assert!(orig_only.functions.iter().all(|f| f.implementation == CandidateImpl::Original));
+        assert!(orig_only.functions.iter().all(|f| f.metrics.is_none()));
+        assert!(orig_only.functions.iter().all(|f| f.reason == "rolled back"));
+
+        // Partial backup table keeps backed-up entries and falls back absent ones to Original.
+        let backup = "static const SelectionEntry SELECTION[] = {\n    {\"zAdd\", IMPL_RUST},\n    {nullptr, IMPL_ORIGINAL}\n};\n";
+        let partial = build_rollback_selection(&base, backup, "rolled back");
+        assert_eq!(partial.counts, SelectionCounts { original: 1, rust: 1, cpp: 0 });
+        assert_eq!(partial.functions[0].implementation, CandidateImpl::Rust);
+        assert!(partial.functions[0].metrics.is_some());
+        assert_eq!(partial.functions[1].implementation, CandidateImpl::Original);
+        assert!(partial.functions[1].metrics.is_none());
+    }
+
+    #[test]
+    fn read_stderr_tail_truncates_large_files() {
+        let tmp = std::env::temp_dir().join(format!("pe-bench-stderr-tail-{}.txt", std::process::id()));
+        let mut data = "A".repeat(100);
+        data.push_str("TAIL_MARKER");
+        fs::write(&tmp, data.as_bytes()).unwrap();
+        let tail = read_stderr_tail(&tmp, 32);
+        let _ = fs::remove_file(&tmp);
+        assert!(tail.contains("truncated"));
+        assert!(tail.ends_with("TAIL_MARKER"));
     }
 
     #[test]
