@@ -582,6 +582,44 @@ fn args_xrefs(cfg: &ZwordConfig, target: &str, symbol_or_addr: &str, limit: usiz
     args
 }
 
+fn args_callgraph(
+    subcmd: &str,
+    cfg: &ZwordConfig,
+    target: &str,
+    func: &str,
+    limit: usize,
+) -> Vec<String> {
+    let mut args = vec![
+        subcmd.to_string(),
+        target.to_string(),
+        func.to_string(),
+        "--detail".to_string(),
+        "brief".to_string(),
+        "--budget-ms".to_string(),
+        cfg.budget_ms.to_string(),
+        "--limit".to_string(),
+        limit.clamp(1, 64).to_string(),
+    ];
+    cfg.append_store_arg(&mut args);
+    args
+}
+
+fn extract_callgraph_addrs(raw: &Value, key: &str) -> Vec<String> {
+    raw.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("address")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_hex_address(s))
+                        .map(|s| s.to_ascii_lowercase())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // Evidence selector parsing
 // ---------------------------------------------------------------------------
@@ -1772,6 +1810,60 @@ impl PeEngine {
         let target_str = target.to_string_lossy();
         let raw = self.run_json(&args_xrefs(&self.config, &target_str, sym, DEFAULT_PAGE_LIMIT))?;
         Ok(parse_xrefs_value(target, target_sha256, sym.to_string(), raw))
+    }
+
+    /// List direct callers of `func` via `zword callers --detail brief`.
+    pub fn callers(
+        &self,
+        target: &Path,
+        func: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, PeEngineError> {
+        self.ensure_ready(target)?;
+        let sym = func.trim();
+        validate_non_flag_arg("function or address", sym)?;
+        let target_str = target.to_string_lossy();
+        let raw = self.run_json(&args_callgraph("callers", &self.config, &target_str, sym, limit))?;
+        Ok(extract_callgraph_addrs(&raw, "callers"))
+    }
+
+    /// List direct internal callees of `func` via `zword callees --detail brief`.
+    pub fn callees(
+        &self,
+        target: &Path,
+        func: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, PeEngineError> {
+        self.ensure_ready(target)?;
+        let sym = func.trim();
+        validate_non_flag_arg("function or address", sym)?;
+        let target_str = target.to_string_lossy();
+        let raw = self.run_json(&args_callgraph("callees", &self.config, &target_str, sym, limit))?;
+        Ok(extract_callgraph_addrs(&raw, "callees"))
+    }
+
+    /// Discover direct internal `0x...` callers + callees of `func` (deduplicated, excluding `func`).
+    pub fn neighbors(
+        &self,
+        target: &Path,
+        func: &str,
+        per_dir_limit: usize,
+    ) -> Vec<String> {
+        let self_norm = func.trim().to_ascii_lowercase();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for list in [
+            self.callers(target, func, per_dir_limit).unwrap_or_default(),
+            self.callees(target, func, per_dir_limit).unwrap_or_default(),
+        ] {
+            for addr in list {
+                let norm = addr.to_ascii_lowercase();
+                if norm != self_norm && is_hex_address(&norm) && seen.insert(norm.clone()) {
+                    out.push(norm);
+                }
+            }
+        }
+        out
     }
 
     /// Retrieve structured decompilation evidence wrapped with the target's SHA-256.

@@ -1,0 +1,42 @@
+{
+  "_readme": "Model & reasoning registry for Sub-REx64. Nothing is used unless you explicitly pick it in the app or CLI. Prompts go to stdin unless an argument contains {prompt} or {prompt_file}. Optional model_args / effort_args are inserted only when you pick a model or effort. Ollama is never auto-started.",
+  "agents": [
+    {
+      "id": "codex",
+      "label": "Codex (read-only sandbox)",
+      "command": ["codex.cmd", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "-"],
+      "model_args": ["-m", "{model}"],
+      "effort_args": ["-c", "model_reasoning_effort={effort}"],
+      "models": ["o3", "o4-mini", "gpt-5", "gpt-5-codex"],
+      "effort_levels": ["low", "medium", "high"]
+    },
+    {
+      "id": "agy",
+      "label": "Antigravity CLI",
+      "command": ["agy", "--print", "{prompt}"],
+      "model_args": ["--model", "{model}"],
+      "effort_args": ["--effort", "{effort}"],
+      "models": ["gemini-4-carbon", "gemini-helium", "claude-opus-5-5"],
+      "effort_levels": ["none", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude",
+      "label": "Claude Code",
+      "command": ["claude", "-p"],
+      "model_args": ["--model", "{model}"],
+      "effort_args": ["--effort", "{effort}"],
+      "models": ["sonnet", "opus", "haiku"],
+      "effort_levels": ["low", "medium", "high"]
+    },
+    {
+      "id": "ollama",
+      "label": "Ollama (local — never auto-started)",
+      "command": ["ollama", "run"],
+      "model_args": ["{model}"],
+      "effort_args": [],
+      "models": [],
+      "effort_levels": [],
+      "note": "No Ollama models installed. Pull one manually only if you want local inference."
+    }
+  ]
+}

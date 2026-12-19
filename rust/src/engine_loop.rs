@@ -43,12 +43,13 @@ pub const PLAN_FILE: &str = "plan.json";
 pub const GRAPH_FILE: &str = "graph.json";
 pub const STATE_FILE: &str = "state.json";
 pub const ZWORD_SUMMARY_FILE: &str = "zword-summary.json";
+pub const TARGETS_DIR: &str = "targets";
 
 const DEFAULT_PORT_ID: &str = "pe_decompile";
 const DEFAULT_THREAD_ID: &str = "main";
 const DEFAULT_SESSION_DEADLINE_OFFSET_MS: i64 = 24 * 60 * 60 * 1_000;
-const MAX_SNIPPET_LINES: usize = 60;
-const MAX_SNIPPET_CHARS: usize = 4_000;
+const MAX_SNIPPET_LINES: usize = 200;
+const MAX_SNIPPET_CHARS: usize = 16_000;
 
 const SCALER_HISTORY_CAP: usize = 20;
 const STALL_THRESHOLD_MS: i64 = 120_000;
@@ -230,6 +231,8 @@ pub struct WorkerSlot {
     pub slot: usize,
     /// `"idle"` or `"running"`.
     pub status: String,
+    #[serde(default)]
+    pub cluster: Option<String>,
     pub target: Option<String>,
     pub action: Option<String>,
     pub started_at: Option<String>,
@@ -523,19 +526,20 @@ impl AdaptiveScaler {
             ));
         }
 
+        let fast_swarm_burst = self.max_workers > 6 && prev == 1 && queued >= 3 && blockers.is_empty();
         let (action, next, reason) = if prev >= self.max_workers {
             (
                 "hold",
                 self.max_workers,
                 format!("holding at max_workers={} (in_flight={in_flight}, queued={queued})", self.max_workers),
             )
-        } else if queued <= prev {
+        } else if queued <= prev && !fast_swarm_burst {
             (
                 "hold",
                 prev,
                 format!("holding at {prev} worker(s): queued targets ({queued}) <= current workers ({prev})"),
             )
-        } else if self.completed_since_change < SCALER_SCALE_UP_COOLDOWN_DONE {
+        } else if self.completed_since_change < SCALER_SCALE_UP_COOLDOWN_DONE && !fast_swarm_burst {
             (
                 "hold",
                 prev,
@@ -550,7 +554,18 @@ impl AdaptiveScaler {
                 format!("holding at {prev} worker(s): {}", blockers.join(", ")),
             )
         } else {
-            let bumped = (prev + 1).min(self.max_workers);
+            let step = if self.max_workers > 6 {
+                if queued >= prev + 4 {
+                    4
+                } else if queued >= prev + 2 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            let bumped = (prev + step).min(self.max_workers);
             self.completed_since_change = 0;
             (
                 "scale_up",
@@ -625,7 +640,48 @@ pub struct TargetRecord {
     pub call_id: Option<String>,
     pub address: Option<String>,
     pub function_name: Option<String>,
+    pub summary: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub hop: usize,
+}
+
+fn extract_first_hex_addr(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        let is_0x = bytes[i] == b'0' && bytes[i + 1] == b'x';
+        let is_sub = i + 4 < bytes.len() && &bytes[i..i + 4] == b"sub_";
+        if is_0x || is_sub {
+            let start = if is_0x { i + 2 } else { i + 4 };
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end - start >= 6 {
+                return Some(format!("0x{}", &lower[start..end]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_target_spec(raw: &str) -> (Option<String>, Option<String>, String) {
+    let parts: Vec<&str> = raw.splitn(3, '|').collect();
+    if parts.len() == 3 {
+        let cluster = Some(parts[0].trim()).filter(|s| !s.is_empty()).map(str::to_string);
+        let parent = Some(parts[1].trim()).filter(|s| !s.is_empty()).map(str::to_string);
+        let target = parts[2].trim().to_string();
+        (cluster, parent, target)
+    } else {
+        (None, None, raw.trim().to_string())
+    }
 }
 
 /// Top-level run status emitted into `state.json`.
@@ -705,6 +761,10 @@ pub struct LoopState {
     pub activity: ActivityMetrics,
     #[serde(default)]
     pub scaler: ScalerState,
+    #[serde(skip)]
+    pub base_graph: Option<Value>,
+    #[serde(skip)]
+    pub base_writes: Option<Value>,
 }
 
 impl LoopState {
@@ -719,20 +779,24 @@ impl LoopState {
         let mut seen = BTreeSet::new();
         let mut targets = Vec::with_capacity(target_names.len());
         for raw in target_names {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            let (cluster, parent_id, target_clean) = parse_target_spec(raw);
+            if target_clean.is_empty() {
                 continue;
             }
-            let cap_id = make_unique_cap_id(trimmed, &mut seen);
+            let cap_id = make_unique_cap_id(&target_clean, &mut seen);
             targets.push(TargetRecord {
-                target: trimmed.to_string(),
+                target: target_clean,
                 cap_id,
                 status: TargetStatus::Pending,
                 duration_ms: 0,
                 call_id: None,
                 address: None,
                 function_name: None,
+                summary: None,
                 error: None,
+                parent_id,
+                cluster,
+                hop: 0,
             });
         }
         let queued = targets.len();
@@ -763,6 +827,8 @@ impl LoopState {
                 ..ActivityMetrics::default()
             },
             scaler: ScalerState::default(),
+            base_graph: None,
+            base_writes: None,
         }
     }
 
@@ -861,7 +927,8 @@ impl LoopState {
                 json!({
                     "id": t.cap_id,
                     "label": t.target,
-                    "parent": Value::Null,
+                    "parent": t.parent_id,
+                    "cluster": t.cluster,
                     "description": format!("PE target {} ({state_word})", t.target),
                     "required": true,
                     "surface": "external",
@@ -901,32 +968,184 @@ impl LoopState {
         })
     }
 
-    /// Build `graph.json` matching `sky_server`, `run-progress.js`, and `run-graph.js`.
+    /// Build `graph.json` matching `sky_server`, `run-progress.js`, `run-graph.js`, and `sub-rex64-gpui`.
+    /// When `self.base_graph` is provided, merges active & newly crawled cluster stars IN-PLACE
+    /// into the full constellation so runs never collapse the map to a single solo dot.
     pub fn to_graph_json(&self) -> Value {
-        let mut nodes = Vec::with_capacity(self.targets.len());
-        let mut checks = Vec::with_capacity(self.targets.len());
-        let mut round_checks = serde_json::Map::new();
+        let mut nodes: Vec<Value> = self
+            .base_graph
+            .as_ref()
+            .and_then(|g| g.get("nodes"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut checks: Vec<Value> = self
+            .base_graph
+            .as_ref()
+            .and_then(|g| g.get("checks"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let base_latest_round = self
+            .base_graph
+            .as_ref()
+            .and_then(|g| g.get("rounds"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.last());
+        let mut round_checks = base_latest_round
+            .and_then(|r| r.get("checks"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let round_caps = base_latest_round
+            .and_then(|r| r.get("capabilities"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        // Track existing IDs & map known hex addresses in `base_graph` to their existing star IDs
+        // so re-decompiling an existing star (even a group like `police_cop_car` that owns `0x141105ca0`)
+        // updates it IN-PLACE instead of spawning a duplicate child or `Checks: 1 / 2`!
+        let mut existing_ids = BTreeSet::new();
+        let mut addr_to_existing: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for n in &nodes {
+            if let Some(id) = n.get("id").and_then(Value::as_str) {
+                existing_ids.insert(id.to_string());
+                for field in [
+                    Some(id),
+                    n.get("label").and_then(Value::as_str),
+                    n.get("description").and_then(Value::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(addr) = extract_first_hex_addr(field) {
+                        addr_to_existing.entry(addr).or_insert_with(|| id.to_string());
+                    }
+                }
+            }
+        }
+
+        // First clear stale `active: true` flags left over from any previous run snapshot
+        for n in &mut nodes {
+            if let Some(obj) = n.as_object_mut() {
+                obj.insert("active".into(), json!(false));
+            }
+        }
 
         for t in &self.targets {
             let check_name = format!("decompile_{}", t.cap_id);
-            nodes.push(json!({
-                "id": t.cap_id,
-                "parent": Value::Null,
-                "label": t.target,
-                "in_scope": true,
-            }));
-            checks.push(json!({
-                "name": check_name,
-                "capabilities": [t.cap_id],
-                "group": "retained",
-                "baseline": "passed",
-                "tests_total": 1,
-            }));
+            let description = t
+                .summary
+                .clone()
+                .or_else(|| t.error.as_ref().map(|e| format!("FAILED: {e}")))
+                .unwrap_or_else(|| match t.status {
+                    TargetStatus::Running => format!("Active in Zword: {}", t.target),
+                    _ => format!("Queued in cluster ({})", t.target),
+                });
+            let baseline = match t.status {
+                TargetStatus::Passed => "passed",
+                TargetStatus::Failed => "failed",
+                TargetStatus::Pending | TargetStatus::Running => "not_run",
+            };
             let status = match t.status {
                 TargetStatus::Passed => "passed",
                 TargetStatus::Failed => "failed",
                 TargetStatus::Pending | TargetStatus::Running => "untested",
             };
+            let is_active = t.status == TargetStatus::Running;
+            let norm_target = t.target.trim().to_ascii_lowercase();
+
+            // Match existing star in-place:
+            // 1) exact `cap_id` already exists in graph, OR
+            // 2) `hop == 0` seed whose `parent_id` exists AND already owns `t.target` address, OR
+            // 3) any existing node in `base_graph` already owns `norm_target` address!
+            let matched_id = if existing_ids.contains(&t.cap_id) {
+                Some(t.cap_id.clone())
+            } else if let Some(eid) = addr_to_existing.get(&norm_target) {
+                Some(eid.clone())
+            } else if let Some(ref pid) = t.parent_id
+                && t.hop == 0
+                && existing_ids.contains(pid)
+                && !nodes.iter().any(|n| n.get("parent").and_then(Value::as_str) == Some(pid.as_str()))
+            {
+                Some(pid.clone())
+            } else {
+                None
+            };
+
+            let target_node_id = if let Some(eid) = matched_id {
+                if let Some(existing) = nodes
+                    .iter_mut()
+                    .find(|n| n.get("id").and_then(Value::as_str) == Some(eid.as_str()))
+                    && let Some(obj) = existing.as_object_mut()
+                {
+                    obj.insert("active".into(), json!(is_active));
+                    if let Some(ref cl) = t.cluster {
+                        obj.insert("cluster".into(), json!(cl));
+                    }
+                    if t.summary.is_some() || t.error.is_some() || is_active {
+                        obj.insert("description".into(), json!(description));
+                    }
+                }
+                eid
+            } else {
+                existing_ids.insert(t.cap_id.clone());
+                addr_to_existing.insert(norm_target, t.cap_id.clone());
+                let label = match (&t.function_name, &t.cluster) {
+                    (Some(fn_name), _) => fn_name.clone(),
+                    (None, Some(cl)) if t.hop > 0 => format!("{cl}: {}", t.target),
+                    _ => t.target.clone(),
+                };
+                // Guard against self-parenting (`parent == id`)
+                let safe_parent = t
+                    .parent_id
+                    .as_ref()
+                    .filter(|p| p.as_str() != t.cap_id.as_str())
+                    .cloned();
+                nodes.push(json!({
+                    "id": t.cap_id,
+                    "parent": safe_parent,
+                    "cluster": t.cluster,
+                    "hop": t.hop,
+                    "active": is_active,
+                    "label": label,
+                    "description": description,
+                    "in_scope": true,
+                }));
+                t.cap_id.clone()
+            };
+
+            // Replace any prior `"original"` decompile check for `target_node_id` instead of
+            // appending duplicates (prevents `Checks: 1 / 2`, `1 / 3` forever!).
+            let mut removed_names = Vec::new();
+            checks.retain(|c| {
+                let is_orig = c.get("group").and_then(Value::as_str) != Some("retained");
+                let hits_target = c
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some(target_node_id.as_str()));
+                if is_orig && hits_target {
+                    if let Some(old_name) = c.get("name").and_then(Value::as_str) {
+                        removed_names.push(old_name.to_string());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            for old in removed_names {
+                round_checks.remove(&old);
+            }
+
+            checks.push(json!({
+                "name": check_name,
+                "capabilities": [target_node_id],
+                "group": "original",
+                "baseline": baseline,
+                "tests_total": 1,
+            }));
             round_checks.insert(check_name, json!({ "status": status }));
         }
 
@@ -934,7 +1153,10 @@ impl LoopState {
         let passed = self.passed_count();
         let total = self.targets.len();
         let all_done = total > 0 && (passed + failed) == total;
-        let round_status = if failed > 0 {
+        let any_base_failed = round_caps
+            .values()
+            .any(|v| matches!(v.as_str(), Some("failed" | "regressed")));
+        let round_status = if failed > 0 || any_base_failed {
             "regressed"
         } else if passed > 0 || all_done {
             "checks_passed"
@@ -942,7 +1164,7 @@ impl LoopState {
             "pending"
         };
 
-        let rounds = if total == 0 {
+        let rounds = if total == 0 && nodes.is_empty() {
             vec![]
         } else {
             vec![json!({
@@ -951,6 +1173,7 @@ impl LoopState {
                 "partial_rewrite": true,
                 "status": round_status,
                 "checks": round_checks,
+                "capabilities": round_caps,
             })]
         };
 
@@ -984,7 +1207,10 @@ impl LoopState {
             {"id": "deliver", "title": "Deliver", "role": "verifier"}
         ]);
 
-        let (states, current, terminal, paused, rewrite_status, verify_status, deliver_status) =
+        // Honest 6-stage state: `run-loop` performs Discover -> Scope -> Freeze/Decompile.
+        // Rewrite, Verify, and Deliver remain honestly `pending` until real Rust rewrites
+        // are written and verified.
+        let (states, current, terminal, paused, freeze_status, rewrite_status, verify_status, deliver_status) =
             match self.status {
                 LoopStatus::Idle => (
                     json!(["done", "pending", "pending", "pending", "pending", "pending"]),
@@ -994,51 +1220,57 @@ impl LoopState {
                     "pending",
                     "pending",
                     "pending",
+                    "pending",
                 ),
                 LoopStatus::Running => (
-                    json!(["done", "done", "done", "running", "pending", "pending"]),
-                    3usize,
+                    json!(["done", "done", "running", "pending", "pending", "pending"]),
+                    2usize,
                     false,
                     false,
                     "running",
                     "pending",
                     "pending",
+                    "pending",
                 ),
                 LoopStatus::Paused => (
-                    json!(["done", "done", "done", "paused", "pending", "pending"]),
-                    3usize,
+                    json!(["done", "done", "paused", "pending", "pending", "pending"]),
+                    2usize,
                     false,
                     true,
                     "paused",
                     "pending",
                     "pending",
+                    "pending",
                 ),
                 LoopStatus::Cancelled => (
-                    json!(["done", "done", "done", "failed", "pending", "pending"]),
-                    3usize,
+                    json!(["done", "done", "failed", "pending", "pending", "pending"]),
+                    2usize,
                     true,
                     false,
                     "cancelled",
                     "pending",
                     "pending",
+                    "pending",
                 ),
                 LoopStatus::Succeeded => (
-                    json!(["done", "done", "done", "done", "done", "done"]),
-                    5usize,
+                    json!(["done", "done", "done", "pending", "pending", "pending"]),
+                    2usize,
                     true,
                     false,
                     "done",
-                    "done",
-                    "done",
+                    "pending",
+                    "pending",
+                    "pending",
                 ),
                 LoopStatus::CompletedWithGaps => (
-                    json!(["done", "done", "done", "done", "failed", "done"]),
-                    5usize,
+                    json!(["done", "done", "failed", "pending", "pending", "pending"]),
+                    2usize,
                     true,
                     false,
-                    "done",
                     "failed",
-                    "done",
+                    "pending",
+                    "pending",
+                    "pending",
                 ),
             };
 
@@ -1100,16 +1332,16 @@ impl LoopState {
                     "summary": format!("{total} target(s) selected"),
                 },
                 "freeze": {
-                    "status": if matches!(self.status, LoopStatus::Idle) { "pending" } else { "done" },
-                    "summary": format!("Session journal rev {}", self.session_revision),
+                    "status": freeze_status,
+                    "summary": format!("{passed}/{total} decompiled, {failed} failed (rev {})", self.session_revision),
                 },
                 "rewrite": {
                     "status": rewrite_status,
-                    "summary": format!("{done}/{total} target(s) processed"),
+                    "summary": "Awaiting Rust rewrite (0 rewritten)",
                 },
                 "verify": {
                     "status": verify_status,
-                    "summary": format!("{passed} passed, {failed} failed"),
+                    "summary": "Awaiting rewrite verification (0 verified)",
                 },
                 "deliver": {
                     "status": deliver_status,
@@ -1125,7 +1357,8 @@ impl LoopState {
                 "counters": {
                     "capabilities_total": total,
                     "capabilities_done": done,
-                    "capabilities_verified": passed,
+                    "capabilities_decompiled": passed,
+                    "capabilities_verified": 0,
                     "capabilities_failed": failed,
                 },
                 "freeze": {
@@ -1143,7 +1376,7 @@ impl LoopState {
                     "revisions": [],
                     "flagged_checks": [],
                     "held": [],
-                    "writes": [],
+                    "writes": self.base_writes.clone().unwrap_or_else(|| json!([])),
                 },
             },
             "model": {
@@ -1200,6 +1433,15 @@ pub trait TargetRunner: Sync {
         binary: &Path,
         target: &str,
     ) -> std::result::Result<TargetOutput, String>;
+
+    fn discover_neighbors(
+        &self,
+        _binary: &Path,
+        _target: &str,
+        _per_dir_limit: usize,
+    ) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Real `PeEngine` runner backed by a persistent `--store` directory so Zword
@@ -1278,10 +1520,16 @@ impl TargetRunner for ZwordTargetRunner {
                         .iter()
                         .take(16)
                         .map(|r| {
-                            r.get("from")
-                                .and_then(Value::as_str)
-                                .map(|from| format!("{from}->{target}"))
-                                .unwrap_or_else(|| r.to_string())
+                            let src = r.get("source").or_else(|| r.get("from")).and_then(Value::as_str);
+                            let kind = r.get("kind").and_then(Value::as_str).unwrap_or("ref");
+                            let caller_fn = r
+                                .pointer("/function/address")
+                                .and_then(Value::as_str);
+                            match (src, caller_fn) {
+                                (Some(s), Some(f)) => format!("{kind} {s} (in {f}) -> {target}"),
+                                (Some(s), None) => format!("{kind} {s} -> {target}"),
+                                _ => r.to_string(),
+                            }
                         })
                         .collect()
                 })
@@ -1306,6 +1554,15 @@ impl TargetRunner for ZwordTargetRunner {
             decompile_snippet: snippet,
             xrefs,
         })
+    }
+
+    fn discover_neighbors(
+        &self,
+        binary: &Path,
+        target: &str,
+        per_dir_limit: usize,
+    ) -> Vec<String> {
+        self.engine.neighbors(binary, target, per_dir_limit)
     }
 }
 
@@ -1454,6 +1711,14 @@ pub struct LoopOptions {
     pub budget_usd: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ClusterConfig {
+    crawl_depth: usize,
+    cluster_max: usize,
+    base_graph: Option<Value>,
+    base_writes: Option<Value>,
+}
+
 /// Public options for running the autonomous Zword loop (CLI or background server thread).
 #[derive(Debug, Clone)]
 pub struct RunLoopOptions {
@@ -1466,6 +1731,10 @@ pub struct RunLoopOptions {
     pub max_scan: Option<usize>,
     pub budget_usd: Option<f64>,
     pub adaptive: bool,
+    pub crawl_depth: usize,
+    pub cluster_max: usize,
+    pub base_graph: Option<PathBuf>,
+    pub base_state: Option<PathBuf>,
 }
 
 impl Default for RunLoopOptions {
@@ -1480,6 +1749,10 @@ impl Default for RunLoopOptions {
             max_scan: None,
             budget_usd: None,
             adaptive: true,
+            crawl_depth: 0,
+            cluster_max: 0,
+            base_graph: None,
+            base_state: None,
         }
     }
 }
@@ -1502,22 +1775,34 @@ pub fn run_loop(opts: &RunLoopOptions) -> Result<LoopState> {
     }
     cfg.save_atomic(&config_path)?;
 
-    let mut runner = ZwordTargetRunner::from_options(
+    let runner = ZwordTargetRunner::from_options(
         opts.zword_bin.as_deref(),
         opts.store_dir.as_deref(),
-        false,
+        true,
     );
-    if let Ok(insp) = runner.engine().inspect(&opts.binary) {
-        let exports: Vec<String> = insp
-            .exports
-            .into_iter()
-            .filter_map(|e| e.name)
-            .take(64)
-            .collect();
-        if !exports.is_empty() {
-            runner = runner.with_exports(exports);
-        }
-    }
+
+    let base_graph = opts
+        .base_graph
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let base_writes = opts
+        .base_state
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.pointer("/progress/ledger/writes").cloned());
+
+    let cluster_cfg = ClusterConfig {
+        crawl_depth: opts.crawl_depth.min(3),
+        cluster_max: if opts.crawl_depth > 0 && opts.cluster_max == 0 {
+            32
+        } else {
+            opts.cluster_max
+        },
+        base_graph,
+        base_writes,
+    };
 
     let loop_opts = LoopOptions {
         binary: opts.binary.clone(),
@@ -1527,7 +1812,7 @@ pub fn run_loop(opts: &RunLoopOptions) -> Result<LoopState> {
         max_scan: opts.max_scan,
         budget_usd: opts.budget_usd,
     };
-    run_loop_with_runner(&loop_opts, &runner)
+    run_loop_inner(&loop_opts, &cluster_cfg, &runner, &sample_from_host)
 }
 
 /// Background-thread wrapper around [`run_loop`] usable from `sky_server` `/api/loop/start`.
@@ -1536,24 +1821,35 @@ pub fn run_loop_background(opts: RunLoopOptions) -> Result<()> {
     Ok(())
 }
 
-type SlotTracker = Option<(usize, String, Instant, String)>;
+struct ActiveSlotInfo {
+    idx: usize,
+    target: String,
+    cluster: Option<String>,
+    action: String,
+    started: Instant,
+    started_at: String,
+}
+
+type SlotTracker = Option<ActiveSlotInfo>;
 
 fn build_worker_slots(slot_trackers: &[SlotTracker], desired_slots: usize) -> Vec<WorkerSlot> {
     let count = slot_trackers.len().max(desired_slots);
     let mut slots = Vec::with_capacity(count);
     for slot in 0..count {
         match slot_trackers.get(slot).and_then(Option::as_ref) {
-            Some((_idx, target, started, started_at)) => slots.push(WorkerSlot {
+            Some(info) => slots.push(WorkerSlot {
                 slot,
                 status: "running".to_string(),
-                target: Some(target.clone()),
-                action: Some("decompile".to_string()),
-                started_at: Some(started_at.clone()),
-                elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                cluster: info.cluster.clone(),
+                target: Some(info.target.clone()),
+                action: Some(info.action.clone()),
+                started_at: Some(info.started_at.clone()),
+                elapsed_ms: info.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             }),
             None => slots.push(WorkerSlot {
                 slot,
                 status: "idle".to_string(),
+                cluster: None,
                 target: None,
                 action: None,
                 started_at: None,
@@ -1564,11 +1860,20 @@ fn build_worker_slots(slot_trackers: &[SlotTracker], desired_slots: usize) -> Ve
     slots
 }
 
-/// Run the autonomous loop under `ProcessLock`, `SubBerry` admission gating,
-/// start-low-and-reflect [`AdaptiveScaler`], live worker-slot / activity telemetry,
-/// bounded `std::thread::scope` concurrency, automatic `AutoFA` card recording
-/// on failure, external `control.pause` / `control.cancel` checks, and atomic
-/// live file updates after every single dispatch and completion.
+enum WorkerEvent {
+    Neighbors {
+        idx: usize,
+        neighbors: Vec<String>,
+    },
+    Done {
+        idx: usize,
+        call_id: String,
+        target_name: String,
+        dur_ms: u64,
+        outcome: std::result::Result<TargetOutput, String>,
+    },
+}
+
 pub fn run_loop_with_runner(
     opts: &LoopOptions,
     runner: &(dyn TargetRunner + Sync),
@@ -1578,6 +1883,15 @@ pub fn run_loop_with_runner(
 
 fn run_loop_with_runner_and_sampler(
     opts: &LoopOptions,
+    runner: &(dyn TargetRunner + Sync),
+    sampler: &dyn Fn() -> ResourceSample,
+) -> Result<LoopState> {
+    run_loop_inner(opts, &ClusterConfig::default(), runner, sampler)
+}
+
+fn run_loop_inner(
+    opts: &LoopOptions,
+    cluster_cfg: &ClusterConfig,
     runner: &(dyn TargetRunner + Sync),
     sampler: &dyn Fn() -> ResourceSample,
 ) -> Result<LoopState> {
@@ -1618,7 +1932,8 @@ fn run_loop_with_runner_and_sampler(
         .to_string();
     let binary_sha256 = sha256_file_optional(&opts.binary);
 
-    let mut session = open_or_init_session(&events_path, &run_id, opts.targets.len().max(16) * 2)?;
+    let max_calls_budget = (opts.targets.len() + cluster_cfg.cluster_max).max(32) * 3;
+    let mut session = open_or_init_session(&events_path, &run_id, max_calls_budget)?;
     let mut state = LoopState::new(
         run_id.clone(),
         opts.title.clone(),
@@ -1626,6 +1941,8 @@ fn run_loop_with_runner_and_sampler(
         binary_sha256,
         &opts.targets,
     );
+    state.base_graph = cluster_cfg.base_graph.clone();
+    state.base_writes = cluster_cfg.base_writes.clone();
     if cards_path.is_file() {
         state.card_count = autofa::load_cards_jsonl(&cards_path)
             .map(|c| c.len())
@@ -1669,22 +1986,45 @@ fn run_loop_with_runner_and_sampler(
     let mut stopped_status: Option<LoopStatus> = None;
 
     thread::scope(|scope| -> Result<()> {
-        let (tx, rx) = mpsc::channel::<(
-            usize,
-            String,
-            String,
-            u64,
-            std::result::Result<TargetOutput, String>,
-        )>();
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
         let mut next_idx = 0usize;
         let mut in_flight = 0usize;
-        let total = state.targets.len();
+        let mut discovered_count = 0usize;
+        let mut seen_targets: BTreeSet<String> = state
+            .targets
+            .iter()
+            .map(|t| t.target.to_ascii_lowercase())
+            .collect();
+        let mut seen_caps: BTreeSet<String> = state
+            .targets
+            .iter()
+            .map(|t| t.cap_id.clone())
+            .collect();
+        if let Some(ref bg) = state.base_graph
+            && let Some(arr) = bg.get("nodes").and_then(Value::as_array)
+        {
+            for n in arr {
+                if let Some(id) = n.get("id").and_then(Value::as_str) {
+                    seen_caps.insert(id.to_string());
+                }
+            }
+        }
+        // Identify base group IDs vs leaf IDs so hop-1 neighbors attach cleanly under the right star
+        let base_group_ids: BTreeSet<String> = state
+            .base_graph
+            .as_ref()
+            .and_then(|g| g.get("nodes"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|n| n.get("parent").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         loop {
-            if stopped_status.is_none() && next_idx < total {
-                // Re-read config.json before each wave so external pause / cancel / limit /
-                // adaptive updates take effect cleanly between waves.
+            if stopped_status.is_none() && next_idx < state.targets.len() {
                 let live_cfg =
                     LoopConfig::load_or_default(&config_path).unwrap_or_else(|_| cfg.clone());
                 scaler.set_adaptive(live_cfg.adaptive);
@@ -1708,7 +2048,7 @@ fn run_loop_with_runner_and_sampler(
                         "External control.pause observed; pausing before next target",
                     );
                 } else {
-                    let queued = total.saturating_sub(next_idx);
+                    let queued = state.targets.len().saturating_sub(next_idx);
                     let err_rate = rolling_error_rate(&recent_outcomes);
                     let decision = scaler.reflect(&sampler(), queued, in_flight, err_rate);
                     state.scaler = scaler.to_state();
@@ -1751,7 +2091,7 @@ fn run_loop_with_runner_and_sampler(
 
             while stopped_status.is_none()
                 && in_flight < scaler.current_workers()
-                && next_idx < total
+                && next_idx < state.targets.len()
             {
                 let live_cfg =
                     LoopConfig::load_or_default(&config_path).unwrap_or_else(|_| cfg.clone());
@@ -1785,13 +2125,16 @@ fn run_loop_with_runner_and_sampler(
                 let idx = next_idx;
                 next_idx += 1;
                 let target_name = state.targets[idx].target.clone();
+                let target_cluster = state.targets[idx].cluster.clone();
+                let target_hop = state.targets[idx].hop;
+                let will_crawl = target_hop < cluster_cfg.crawl_depth;
                 let now_ms = subberry::now_epoch_ms();
                 let req_id = format!("{run_id}-t{idx:04}-{now_ms}");
                 let req = AdmitRequest::new(
                     req_id,
                     DEFAULT_THREAD_ID,
                     DEFAULT_PORT_ID,
-                    json!({ "target": target_name, "binary": state.binary_name }),
+                    json!({ "target": target_name, "cluster": target_cluster, "binary": state.binary_name }),
                     now_ms,
                 );
                 let receipt = session
@@ -1808,8 +2151,18 @@ fn run_loop_with_runner_and_sampler(
                     slot_trackers.push(None);
                     slot_trackers.len() - 1
                 };
-                slot_trackers[slot_idx] =
-                    Some((idx, target_name.clone(), Instant::now(), now_iso_utc()));
+                slot_trackers[slot_idx] = Some(ActiveSlotInfo {
+                    idx,
+                    target: target_name.clone(),
+                    cluster: target_cluster.clone(),
+                    action: if will_crawl {
+                        "crawl".to_string()
+                    } else {
+                        "decompile".to_string()
+                    },
+                    started: Instant::now(),
+                    started_at: now_iso_utc(),
+                });
                 in_flight += 1;
 
                 state.targets[idx].status = TargetStatus::Running;
@@ -1825,18 +2178,21 @@ fn run_loop_with_runner_and_sampler(
                     active_workers,
                     scaler.current_workers(),
                     scaler.max_workers(),
-                    total.saturating_sub(next_idx),
+                    state.targets.len().saturating_sub(next_idx),
                     in_flight,
                     run_started.elapsed().as_secs_f64(),
                     last_progress_epoch_ms,
                 );
+                let cluster_tag = target_cluster
+                    .as_deref()
+                    .map(|c| format!("[{c}] "))
+                    .unwrap_or_default();
                 state.push_event(
                     "rewrite",
                     "running",
                     "dispatch",
                     format!(
-                        "Dispatched target '{target_name}' on slot {slot_idx} (call {})",
-                        receipt.call_id
+                        "{cluster_tag}Dispatched '{target_name}' on W{slot_idx} (hop {target_hop})"
                     ),
                 );
                 state.write_all_artifacts(&opts.out_dir)?;
@@ -1846,9 +2202,19 @@ fn run_loop_with_runner_and_sampler(
                 let call_id = receipt.call_id;
                 scope.spawn(move || {
                     let started = Instant::now();
+                    if will_crawl {
+                        let neighbors = runner.discover_neighbors(binary_path, &target_name, 8);
+                        let _ = tx_c.send(WorkerEvent::Neighbors { idx, neighbors });
+                    }
                     let res = runner.run_target(binary_path, &target_name);
                     let dur_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let _ = tx_c.send((idx, call_id, target_name, dur_ms, res));
+                    let _ = tx_c.send(WorkerEvent::Done {
+                        idx,
+                        call_id,
+                        target_name,
+                        dur_ms,
+                        outcome: res,
+                    });
                 });
             }
 
@@ -1856,13 +2222,107 @@ fn run_loop_with_runner_and_sampler(
                 break;
             }
 
-            let (idx, call_id, target_name, dur_ms, outcome) = rx
+            let evt = rx
                 .recv()
                 .map_err(|e| anyhow!("worker result channel closed unexpectedly: {e}"))?;
+
+            let (idx, call_id, target_name, dur_ms, outcome) = match evt {
+                WorkerEvent::Neighbors { idx, neighbors } => {
+                    if let Some(Some(info)) = slot_trackers
+                        .iter_mut()
+                        .find(|entry| matches!(entry, Some(inf) if inf.idx == idx))
+                    {
+                        info.action = "decompile".to_string();
+                    }
+                    let parent_cluster = state.targets[idx].cluster.clone();
+                    let next_hop = state.targets[idx].hop + 1;
+                    // Attach hop-1 neighbors under the group node if seed's parent is a base group,
+                    // otherwise under the discovering star's node ID so clusters form true 3D trees!
+                    let attach_parent = if state.targets[idx].hop == 0
+                        && let Some(ref pid) = state.targets[idx].parent_id
+                        && base_group_ids.contains(pid)
+                    {
+                        Some(pid.clone())
+                    } else if state.targets[idx].hop == 0
+                        && let Some(ref pid) = state.targets[idx].parent_id
+                    {
+                        Some(pid.clone())
+                    } else {
+                        Some(state.targets[idx].cap_id.clone())
+                    };
+
+                    let mut added = 0usize;
+                    for nb in neighbors {
+                        if discovered_count >= cluster_cfg.cluster_max {
+                            break;
+                        }
+                        let norm = nb.trim().to_ascii_lowercase();
+                        if norm.is_empty() || !seen_targets.insert(norm.clone()) {
+                            continue;
+                        }
+                        let cap_id = make_unique_cap_id(&norm, &mut seen_caps);
+                        state.targets.push(TargetRecord {
+                            target: norm,
+                            cap_id,
+                            status: TargetStatus::Pending,
+                            duration_ms: 0,
+                            call_id: None,
+                            address: None,
+                            function_name: None,
+                            summary: None,
+                            error: None,
+                            parent_id: attach_parent.clone(),
+                            cluster: parent_cluster.clone(),
+                            hop: next_hop,
+                        });
+                        discovered_count += 1;
+                        added += 1;
+                    }
+                    if added > 0 {
+                        let ctag = parent_cluster
+                            .as_deref()
+                            .map(|c| format!("[{c}] "))
+                            .unwrap_or_default();
+                        state.push_event(
+                            "discover",
+                            "running",
+                            "crawl",
+                            format!(
+                                "{ctag}Expanded +{added} neighbor function(s) from {} (cluster total={})",
+                                state.targets[idx].target,
+                                state.targets.len()
+                            ),
+                        );
+                    }
+                    let active_workers = slot_trackers.iter().filter(|s| s.is_some()).count();
+                    state.worker_slots = build_worker_slots(
+                        &slot_trackers,
+                        scaler.current_workers().max(in_flight),
+                    );
+                    state.refresh_activity(
+                        active_workers,
+                        scaler.current_workers(),
+                        scaler.max_workers(),
+                        state.targets.len().saturating_sub(next_idx),
+                        in_flight,
+                        run_started.elapsed().as_secs_f64(),
+                        last_progress_epoch_ms,
+                    );
+                    state.write_all_artifacts(&opts.out_dir)?;
+                    continue;
+                }
+                WorkerEvent::Done {
+                    idx,
+                    call_id,
+                    target_name,
+                    dur_ms,
+                    outcome,
+                } => (idx, call_id, target_name, dur_ms, outcome),
+            };
             in_flight -= 1;
             if let Some(pos) = slot_trackers
                 .iter()
-                .position(|entry| matches!(entry, Some((i, _, _, _)) if *i == idx))
+                .position(|entry| matches!(entry, Some(inf) if inf.idx == idx))
             {
                 slot_trackers[pos] = None;
             }
@@ -1893,7 +2353,25 @@ fn run_loop_with_runner_and_sampler(
                     state.targets[idx].status = TargetStatus::Passed;
                     state.targets[idx].address = out.address.clone();
                     state.targets[idx].function_name = out.function_name.clone();
+                    state.targets[idx].summary = Some(out.summary.clone());
                     state.targets[idx].error = None;
+                    let target_dir = opts.out_dir.join(TARGETS_DIR);
+                    let _ = fs::create_dir_all(&target_dir);
+                    let _ = write_json_atomic(
+                        &target_dir.join(format!("{}.json", state.targets[idx].cap_id)),
+                        &json!({
+                            "cap_id": state.targets[idx].cap_id,
+                            "target": out.target,
+                            "binary_name": out.binary_name,
+                            "function_name": out.function_name,
+                            "address": out.address,
+                            "status": "decompiled",
+                            "duration_ms": dur_ms,
+                            "summary": out.summary,
+                            "decompile_snippet": out.decompile_snippet,
+                            "xrefs": out.xrefs,
+                        }),
+                    );
                     state.zword_summary = ZwordSummary {
                         binary_name: out.binary_name,
                         summary: out.summary.clone(),
@@ -1902,10 +2380,10 @@ fn run_loop_with_runner_and_sampler(
                         xrefs: out.xrefs,
                     };
                     state.push_event(
-                        "verify",
+                        "freeze",
                         "passed",
-                        "complete",
-                        format!("Target '{target_name}' passed in {dur_ms}ms"),
+                        "decompile",
+                        format!("Decompiled '{target_name}' in {dur_ms}ms"),
                     );
                 }
                 Err(err_msg) => {
@@ -1916,15 +2394,29 @@ fn run_loop_with_runner_and_sampler(
                             anyhow!("SubBerry record_dispatch_error failed for '{target_name}': {e}")
                         })?;
                     state.targets[idx].status = TargetStatus::Failed;
+                    state.targets[idx].summary = None;
                     state.targets[idx].error = Some(err_msg.clone());
+                    let target_dir = opts.out_dir.join(TARGETS_DIR);
+                    let _ = fs::create_dir_all(&target_dir);
+                    let _ = write_json_atomic(
+                        &target_dir.join(format!("{}.json", state.targets[idx].cap_id)),
+                        &json!({
+                            "cap_id": state.targets[idx].cap_id,
+                            "target": target_name,
+                            "status": "failed",
+                            "duration_ms": dur_ms,
+                            "error": err_msg,
+                            "xrefs": [],
+                        }),
+                    );
                     let card_count =
                         record_autofa_failure(&cards_path, &run_id, &target_name, &err_msg, dur_ms)?;
                     state.card_count = card_count;
                     state.push_event(
-                        "verify",
+                        "freeze",
                         "failed",
                         "failure",
-                        format!("Target '{target_name}' failed: {err_msg}"),
+                        format!("Decompile failed for '{target_name}': {err_msg}"),
                     );
                 }
             }
@@ -1945,7 +2437,7 @@ fn run_loop_with_runner_and_sampler(
                 active_workers,
                 scaler.current_workers(),
                 scaler.max_workers(),
-                total.saturating_sub(next_idx),
+                state.targets.len().saturating_sub(next_idx),
                 in_flight,
                 run_started.elapsed().as_secs_f64(),
                 last_progress_epoch_ms,
@@ -2404,6 +2896,20 @@ pub fn run_loop_cli(args: &[String]) -> Result<String> {
             .to_string()
     });
 
+    let crawl_depth = match cli_value_arg(args, "--crawl-depth") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .with_context(|| format!("invalid --crawl-depth: {raw}"))?
+            .min(3),
+        None => 0,
+    };
+    let cluster_max = match cli_value_arg(args, "--cluster-max") {
+        Some(raw) => parse_usize_pos("--cluster-max", &raw)?.min(256),
+        None => 0,
+    };
+    let base_graph = cli_value_arg(args, "--base-graph").map(PathBuf::from);
+    let base_state = cli_value_arg(args, "--base-state").map(PathBuf::from);
+
     let opts = RunLoopOptions {
         binary,
         targets,
@@ -2414,6 +2920,10 @@ pub fn run_loop_cli(args: &[String]) -> Result<String> {
         max_scan,
         budget_usd,
         adaptive,
+        crawl_depth,
+        cluster_max,
+        base_graph,
+        base_state,
     };
     let state = run_loop(&opts)?;
     Ok(serde_json::to_string_pretty(&json!({
@@ -2435,7 +2945,7 @@ pub fn run_loop_cli(args: &[String]) -> Result<String> {
 // Internal Helpers
 // ---------------------------------------------------------------------------
 
-fn cli_value_arg(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn cli_value_arg(args: &[String], flag: &str) -> Option<String> {
     for i in 0..args.len() {
         if args[i] == flag {
             return args.get(i + 1).cloned();
@@ -2521,7 +3031,7 @@ fn truncate_snippet(text: &str, max_lines: usize, max_chars: usize) -> String {
     }
 }
 
-fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
     let encoded = serde_json::to_vec_pretty(value)?;
     write_bytes_atomic(path, &encoded)
 }
@@ -2548,13 +3058,28 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()
             .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
         drop(file);
-        fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "atomically rename {} -> {}",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
+        let mut last_err = None;
+        for attempt in 0..12u64 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e).with_context(|| {
+                format!(
+                    "atomically rename {} -> {}",
+                    tmp_path.display(),
+                    path.display()
+                )
+            });
+        }
         Ok(())
     })();
 
@@ -2585,7 +3110,7 @@ fn now_epoch_ms() -> i64 {
 }
 
 /// Format current UTC time as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) using pure std.
-fn now_iso_utc() -> String {
+pub(crate) fn now_iso_utc() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
