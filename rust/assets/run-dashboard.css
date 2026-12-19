@@ -1,0 +1,374 @@
+/*
+ * Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The run page (run-dashboard.html). Its colors and type are the theme's (theme.css, loaded before this
+   sheet), named by their job. What stands for the run's progress (a stage, a milestone, a step) takes the color
+   of its state: done green, at work blue, waiting on its owner or ended with gaps yellow, failed red, not
+   reached gray. Who works in a stage is a small picture beside it, not a color; green also marks the side that
+   writes (the author and its sessions). */
+:root { --write: var(--green-9); --label-tracking: var(--tracking-wide);
+  /* The two roles, as pictures a mask cuts out of the text's color: the side that understands and verifies
+     (a check in a ring), the side that implements (a pen). */
+  --icon-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.1'/%3E%3Cpath d='M5.3 8.3l1.9 1.9 3.6-4.1'/%3E%3C/svg%3E");
+  --icon-write: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.7 13.3l.7-3.1 7.3-7.3a1.45 1.45 0 0 1 2.05 0l.35.35a1.45 1.45 0 0 1 0 2.05l-7.3 7.3z'/%3E%3Cpath d='M9.5 4.1l2.4 2.4'/%3E%3C/svg%3E"); }
+:lang(zh) { --label-tracking: .02em; }  /* no wide tracking on Han characters */
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font-size: var(--text-4); line-height: 1.5; }
+.wrap { --wrap: 1328px; max-width: var(--wrap); margin: 0 auto; padding: 0 28px 72px; }  /* the gutter of the overview's bars */
+code, .mono { font-family: var(--mono); font-size: var(--text-2); letter-spacing: 0; }
+a { color: var(--ink); text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+a:hover { text-decoration-color: currentColor; }
+h1, h2 { font-family: var(--serif); font-weight: var(--serif-display-weight); font-variation-settings: "opsz" var(--serif-display-opsz);
+  letter-spacing: var(--tracking-display); }
+h2 { font-size: var(--text-8); line-height: 1.2; letter-spacing: var(--tracking-tight); }
+.role-verifier { --role-icon: var(--icon-check); }
+.role-implementer { --role-icon: var(--icon-write); }
+
+/* The mark and what this page is, then the run's name and its state. The mark's row is the top bar of the
+   overview page (the page the run's link opens): as high, spaced alike, and as wide as the window, so that the
+   mark and the way to the other page stand where they stand there; in a window wider than the page's column the
+   row reaches out of the column by half the difference on each side. A test holds the two rows alike. */
+.masthead { display: flex; align-items: center; gap: 16px; height: 60px; margin: 0 min(0px, (var(--wrap) - 100vw) / 2); }
+.masthead .nz-mark { flex: none; }
+.masthead-tag { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; padding-left: 16px; border-left: 1px solid var(--line);
+  font-family: var(--mono); font-size: var(--text-1); letter-spacing: var(--label-tracking); text-transform: uppercase; white-space: nowrap; color: var(--ink-3); }
+.masthead-tag::before { content: ""; flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--green-9); }
+/* The way back to the overview of the run, at the far end of the mark's row: a button (.button, below) of the
+   make of the overview's way here, in the same place. */
+.masthead-back { flex: none; margin-left: auto; white-space: nowrap; }
+.top { display: flex; flex-wrap: wrap; gap: 14px 32px; align-items: flex-end; justify-content: space-between; padding: 20px 0 6px; }
+h1 { margin: 0; font-size: clamp(30px, 3.4vw, 44px); line-height: 1.08; overflow-wrap: anywhere; }
+.top > .jobmeta { margin-left: auto; }
+.jobmeta .ran { font-variant-numeric: tabular-nums; }
+.jobmeta b { color: var(--ink); font-weight: 600; }
+.notify { align-self: flex-end; }
+.notify[aria-pressed="true"] { color: var(--ok-text); }
+.jobmeta { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; color: var(--ink-2); font-size: var(--text-3); }
+/* A state: a soft ground, a border, the state's text, and nothing solid. */
+.pill { display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px; border-radius: var(--radius-pill);
+  font-family: var(--mono); font-size: var(--text-2); font-weight: 500; letter-spacing: var(--tracking-small);
+  background: var(--panel-2); color: var(--ink-2); border: 1px solid var(--line); }
+.pill.active { background: var(--info-soft); color: var(--info-text); border-color: var(--info-line); }
+.pill.done { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+.pill.gap, .pill.paused { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-line); }
+.pill.failed { background: var(--bad-soft); color: var(--bad-text); border-color: var(--bad-line); }
+/* A delivery whose gaps are only checks nobody configured: the same word, drawn as an outline. Nothing failed. */
+.pill.gap.quiet { background: transparent; }
+.live { display: inline-flex; align-items: center; gap: 7px; }
+.live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: beat 2s infinite; }
+.live.off i { background: var(--mute); animation: none; }
+.live.lost i { background: var(--bad); animation: none; }
+@keyframes beat { 0% { box-shadow: 0 0 0 0 rgba(var(--g), .5); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+/* A control of the job: an outline, since most of them stop or undo something. */
+.button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 15px; border-radius: var(--radius-pill); font-family: inherit; font-weight: 600; font-size: var(--text-3);
+  background: transparent; color: var(--ink); border: 1px solid var(--line-strong); text-decoration: none; }
+.button:hover { border-color: var(--gray-10); background: var(--gray-a2); }
+.button:disabled { opacity: .55; cursor: default; }
+.notice { margin: 16px 0 0; padding: 10px 14px; border-radius: var(--radius-s); background: var(--bad-soft); color: var(--bad-text); border: 1px solid var(--bad-line); }
+
+.ico { width: 16px; height: 16px; flex: none; display: inline-grid; place-items: center; }
+.ico svg { width: 16px; height: 16px; }
+.c-done { color: var(--ok-text); } .c-failed, .c-stopped { color: var(--bad-text); } .c-gap, .c-looped, .c-paused { color: var(--warn-text); }
+.c-pending, .c-notrun, .c-skipped { color: var(--ink-3); } .c-active { color: var(--info-text); }
+.spin { width: 13px; height: 13px; border-radius: 50%; border: 2px solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* The legend: the picture that says who works in a stage, and what the color of a stage or a step's dot says. */
+.legend { display: flex; flex-wrap: wrap; gap: 8px 34px; margin: 18px 0 0; color: var(--ink-2); font-size: var(--text-3); }
+.legend-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; min-width: 0; }
+.legend-group > b { font-family: var(--mono); font-size: var(--text-1); font-weight: 500; letter-spacing: var(--label-tracking); text-transform: uppercase; color: var(--ink-3); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.legend span[hidden], .legend-group[hidden] { display: none; }
+.legend .fdot { animation: none; box-shadow: none; }
+/* Closed as the page opens: the flow reads without it, and it explains only what this run's flow shows. */
+.legend-fold { margin-top: 14px; }
+.legend-fold > summary { cursor: pointer; width: fit-content; color: var(--ink-3); font-size: var(--text-2); }
+.legend-fold > summary:hover { color: var(--ink-2); }
+.legend-fold > .legend { margin-top: 10px; }
+.together-key { width: 12px; height: 14px; border-left: 2px solid var(--line-strong); background: linear-gradient(var(--ink-3), var(--ink-3)) 5px 2px / 7px 2px no-repeat,
+  linear-gradient(var(--ink-3), var(--ink-3)) 5px 9px / 7px 2px no-repeat; }
+.role-key { display: none; }
+.role-key.role-verifier, .role-key.role-implementer { display: inline-block; width: 14px; height: 14px; background: var(--ink-2); -webkit-mask: var(--role-icon) center / contain no-repeat; mask: var(--role-icon) center / contain no-repeat; }
+
+/* ---------- single detail panel ---------- */
+.detail { --st: var(--gray-8); --st-text: var(--ink-2);
+  margin-top: 18px; background: var(--card); border: 1px solid var(--line-2); border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 22px 24px 20px; position: relative; }
+/* The stage's state, as in the flow's head: the mark on the panel's upper edge and the stage's number take its color. */
+.detail[data-state="done"] { --st: var(--ok); --st-text: var(--ok-text); }
+.detail[data-state="active"] { --st: var(--info); --st-text: var(--info-text); }
+.detail[data-state="gap"], .detail[data-state="looped"], .detail[data-state="paused"] { --st: var(--warn); --st-text: var(--warn-text); }
+.detail[data-state="failed"], .detail[data-state="stopped"] { --st: var(--bad); --st-text: var(--bad-text); }
+.detail::before { content: ""; position: absolute; left: 24px; top: -1px; width: 44px; height: 2px; border-radius: 0 0 2px 2px; background: var(--st); }
+.detail[data-state="failed"] { border-color: var(--bad-line); }
+.detail-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; }
+.detail-h .n { font-family: var(--serif); font-weight: var(--serif-display-weight); font-variation-settings: "opsz" var(--serif-display-opsz);
+  color: var(--st-text); font-size: 30px; line-height: 1; letter-spacing: var(--tracking-display); font-variant-numeric: tabular-nums lining-nums; }
+.detail-h h2 { margin: 0; font-size: var(--text-9); }
+.detail-h .chip { margin-left: auto; align-self: center; }
+.detail-does { flex-basis: 100%; order: 9; margin: -2px 0 0; color: var(--ink-2); font-size: var(--text-3); }
+.text-button { font: inherit; font-size: var(--text-3); color: var(--ink-2); background: none; border: 0; cursor: pointer; padding: 2px 4px;
+  text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+.text-button:hover { color: var(--ink); text-decoration-color: currentColor; }
+.role { font-size: var(--text-2); color: var(--ink-3); display: inline-flex; align-items: center; gap: 6px; align-self: center; }
+.role i { display: none; }
+.role-verifier .role i, .role-implementer .role i { display: block; flex: none; width: 13px; height: 13px; background: var(--ink-3); -webkit-mask: var(--role-icon) center / contain no-repeat; mask: var(--role-icon) center / contain no-repeat; }
+.chip { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: var(--text-1); font-weight: 500; letter-spacing: var(--tracking-small);
+  padding: 2px 9px; border-radius: var(--radius-pill); white-space: nowrap; border: 1px solid transparent; }
+.chip.done { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+.chip.active { background: var(--info-soft); color: var(--info-text); border-color: var(--info-line); }
+.chip.failed, .chip.stopped { background: var(--bad-soft); color: var(--bad-text); border-color: var(--bad-line); }
+.chip.gap, .chip.looped, .chip.paused { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-line); }
+.chip.pending, .chip.notrun, .chip.unknown { background: var(--panel-2); color: var(--ink-3); border-color: var(--line); }
+.now { margin: 16px 0 6px; padding: 10px 14px; border-radius: var(--radius-s); background: var(--panel-2); border: 1px solid var(--line-2);
+  display: flex; gap: 9px; align-items: flex-start; overflow-wrap: anywhere; }
+.now .ico { margin-top: 2px; }
+.detail[data-state="active"] .now { background: var(--info-soft); border-color: var(--info-line); }
+.detail[data-state="failed"] .now, .detail[data-state="stopped"] .now { background: var(--bad-soft); border-color: var(--bad-line); }
+.detail[data-state="gap"] .now, .detail[data-state="looped"] .now, .detail[data-state="paused"] .now { background: var(--warn-soft); border-color: var(--warn-line); }
+
+.flow { list-style: none; margin: 14px 0 0; padding: 0; position: relative; }
+.flow::before { content: ""; position: absolute; left: 11.5px; top: 12px; bottom: 12px; width: 1px; background: var(--line); }
+.flow-item { position: relative; display: grid; grid-template-columns: 24px 1fr; gap: 10px; padding: 6px 0; }
+.flow-item .marker { position: relative; z-index: 1; width: 24px; height: 24px; display: grid; place-items: center; background: var(--panel); }
+.flow-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.flow-label { font-weight: 600; }
+.flow-value { color: var(--ink-2); font-size: var(--text-3); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.flow-status { margin-left: auto; font-family: var(--mono); font-size: var(--text-1); font-weight: 500; letter-spacing: var(--tracking-small); white-space: nowrap; }
+.flow-item.s-pending .flow-label, .flow-item.s-notrun .flow-label, .flow-item.s-unknown .flow-label { color: var(--ink-2); font-weight: 500; }
+.flow-item.kind-note .flow-label { font-weight: 500; color: var(--ink-2); }
+.rule { font-size: var(--text-2); color: var(--ink-3); margin-top: 1px; }
+.tag { font-family: var(--mono); font-size: 10px; font-weight: 600; letter-spacing: var(--label-tracking); padding: 1px 6px; border-radius: 4px; color: var(--ink-3);
+  border: 1px solid var(--line); }
+.tag.decision { color: var(--ink); border-color: var(--line-strong); }
+.diamond { width: 11px; height: 11px; transform: rotate(45deg); border: 1.5px solid currentColor; border-radius: 2px; background: var(--panel); }
+.diamond.c-done { background: var(--ok); border-color: var(--ok); }
+.diamond.c-failed, .diamond.c-stopped { background: var(--bad); border-color: var(--bad); }
+.diamond.c-gap { background: var(--warn); border-color: var(--warn); }
+.diamond.c-active { border-color: var(--info); animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--info) 25%, transparent); } }
+.diamond-key { width: 10px; height: 10px; transform: rotate(45deg); border: 1.5px solid var(--ink-3); border-radius: 2px; display: inline-block; }
+.criteria { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: var(--text-3); }
+.criteria li { display: inline-flex; gap: 5px; align-items: center; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 0; }
+.chip-box { border: 1px solid var(--line-2); border-radius: var(--radius-s); padding: 7px 12px; background: var(--panel-2); min-width: 0; }
+.chip-box dt { font-family: var(--mono); font-size: var(--text-1); color: var(--ink-3); text-transform: uppercase; letter-spacing: var(--label-tracking); }
+.chip-box dd { margin: 2px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+h3.sub { margin: 20px 0 8px; font-family: var(--mono); font-size: var(--text-1); font-weight: 500; letter-spacing: var(--label-tracking); text-transform: uppercase; color: var(--ink-3); }
+.table-wrap { overflow-x: auto; }
+.rounds { width: 100%; border-collapse: collapse; font-size: var(--text-3); font-variant-numeric: tabular-nums; }
+.rounds th { text-align: left; font-family: var(--mono); font-size: var(--text-1); font-weight: 500; letter-spacing: var(--tracking-small); color: var(--ink-3);
+  padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.rounds td { padding: 7px 8px; border-bottom: 1px solid var(--line-2); white-space: nowrap; }
+.rounds tbody tr:first-child td { font-weight: 600; }
+.rounds td.wrap { white-space: normal; min-width: 14em; }
+/* A parallel group (stage 04): its heading, then a row for each request, with its session on the group's time line. */
+.group-h { display: flex; align-items: flex-start; gap: 8px; margin: 14px 0 4px; font-size: var(--text-4); }
+.group-h .ico { margin-top: 2px; }
+.group-t { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.group-h b { font-weight: 600; overflow-wrap: anywhere; }
+.group-sum { color: var(--ink-2); font-size: var(--text-3); overflow-wrap: anywhere; }
+.rounds.requests tbody tr:first-child td { font-weight: inherit; }  /* requests in their order: no row is the newest */
+.sess { display: inline-flex; align-items: center; gap: 8px; }
+.sess-track { position: relative; flex: none; width: 96px; height: 5px; border-radius: 3px; background: var(--gray-a4); overflow: hidden; }
+.sess-bar { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--write); }
+.sess-t { color: var(--ink-2); font-size: var(--text-2); }
+.table-note { margin: 6px 0 0; color: var(--ink-3); font-size: var(--text-2); }
+.embed { margin-top: 18px; border-top: 1px solid var(--line-2); padding-top: 14px; }
+.embed-note { margin: 0 0 10px; color: var(--ink-2); font-size: var(--text-3); }
+.embed-note b { color: var(--ink); font-weight: 600; }
+/* The selection page in its frame stands on this panel's ground (it draws none of its own there). */
+#select-frame { display: block; width: 100%; min-height: 900px; border: 1px solid var(--line-2); border-radius: 12px; background: transparent; color-scheme: dark; }
+
+.footnote { color: var(--ink-3); font-size: var(--text-2); margin-top: 22px; max-width: 78ch; }
+
+@media (max-width: 640px) {   /* as on the overview: the symbol alone (the word is cut off, not shrunk), a smaller button */
+  .masthead { gap: 12px; }
+  .masthead .nz-mark { width: 1.3em; overflow: hidden; }
+  .masthead-tag { padding-left: 12px; }
+  .masthead .masthead-back { padding: 5px 12px; }
+}
+@media (max-width: 560px) {
+  .wrap { padding: 0 16px 48px; }
+  .masthead { height: 56px; }
+  .flow-status { margin-left: 0; }
+  .detail { padding: 16px 14px; }
+  .detail::before { left: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+/* Function graph (run-graph.js): assigned tests in stage 03, results by round in stages 04-05. */
+.fgraph { margin-top: 20px; padding-top: 6px; border-top: 1px solid var(--line-2); }
+.fgraph .fg-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 16px; }
+.fgraph .fg-sum { margin: 4px 0; color: var(--ink-2); font-size: 13px; }
+.fgraph .sd { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px;
+  border-radius: 50%; font-size: 11px; font-weight: 700; line-height: 1; color: var(--ink-3); background: var(--panel-2); border: 1px solid var(--line); }
+.fgraph .sd.s-passed { color: var(--ok-text); background: var(--ok-soft); border-color: var(--ok-line); }
+.fgraph .sd.s-failed { color: var(--bad-text); background: var(--bad-soft); border-color: var(--bad-line); }
+.fgraph .sd.s-partial { color: var(--warn-text); background: var(--warn-soft); border-color: var(--warn-line); }
+.fgraph .sd.s-pending { color: var(--info-text); background: var(--info-soft); border-color: var(--info-line); }
+.fgraph .sd.s-retired { background: transparent; border-style: dashed; }
+.fgraph .sd.s-none { width: 12px; background: transparent; border-color: transparent; }
+.fgraph .sd.s-unknown { color: var(--bad-text); background: transparent; border-color: var(--bad); border-style: dashed; }
+/* Stage 02's two sides of the selection, and whether the tests stand under their capabilities. */
+.fgraph .fg-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 10px 0 2px; }
+.fgraph .fg-seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: var(--radius-pill); overflow: hidden; }
+.fgraph .fg-seg-b { font: inherit; font-size: 13px; padding: 5px 14px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer; }
+.fgraph .fg-seg-b + .fg-seg-b { border-left: 1px solid var(--line-strong); }
+.fgraph .fg-seg-b.on { background: var(--gray-12); color: var(--gray-1); font-weight: 600; }
+.fgraph .fg-toggle { font: inherit; font-size: 13px; display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px 4px 6px; border: 1px solid var(--line);
+  border-radius: var(--radius-pill); background: transparent; color: var(--ink-2); cursor: pointer; }
+.fgraph .fg-toggle.on { color: var(--ink); }
+.fgraph .fg-box { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; border: 1.5px solid var(--line-strong);
+  border-radius: 4px; font-size: 11px; line-height: 1; }
+.fgraph .fg-toggle.on .fg-box { border-color: var(--info); background: var(--info); color: var(--on-info); }
+.fgraph .fg-seg-b:focus-visible, .fgraph .fg-toggle:focus-visible, .fgraph .fg-more:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+.fgraph .fg-warn { color: var(--warn-text); }
+.fgraph .fg-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 2px; }
+.fgraph .fg-tab { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px 4px 6px; border: 1px solid var(--line);
+  border-radius: var(--radius-pill); background: transparent; color: var(--ink-2); font: inherit; font-size: 12.5px; cursor: pointer; }
+.fgraph .fg-tab.on { border-color: var(--gray-11); color: var(--ink); font-weight: 600; }
+.fgraph .fg-tab.running { padding-left: 10px; border-style: dashed; color: var(--ink-2); cursor: default; }
+.fgraph .fg-tab small { color: var(--ink-2); font-size: 11.5px; font-weight: 400; }
+.fgraph .fg-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 10px 0 12px; color: var(--ink-2); font-size: 12.5px; }
+.fgraph .fg-legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.fgraph .fg-tree { overflow-x: auto; margin: -3px -3px 0; padding: 3px 3px 4px; }  /* room for the ring of a card at its edge */
+.fgraph .fg-rootrow { display: flex; justify-content: center; margin-bottom: 12px; }
+.fgraph .fg-rootcard { min-width: min(280px, 100%); max-width: 440px; }
+.fgraph .fg-col { min-width: 0; padding: 6px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--gray-a2); }
+.fgraph .fg-col.out { opacity: .62; }
+.fgraph .fg-node { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; align-content: start; gap: 1px 8px; width: 100%;
+  padding: 7px 9px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--panel-2); color: var(--ink);
+  font: inherit; text-align: left; cursor: pointer; }
+.fgraph .fg-node:hover { border-color: var(--line-strong); }
+.fgraph .fg-node .nm { font-weight: 600; overflow-wrap: anywhere; }
+.fgraph .fg-node small, .fgraph .fg-node .fg-hist { grid-column: 2; }
+.fgraph .fg-node small { color: var(--ink-2); font-size: 12px; }
+.fgraph .fg-node.s-failed { border-color: var(--bad-line); }
+.fgraph .fg-node.s-retired { border-style: dashed; background: transparent; }
+/* A capability that is kept as the original's code (run-graph.js): its name and its mark in the color of kept code. */
+.fgraph .fg-node.kept-whole { border-color: var(--info-line); }
+.fgraph .fg-node.kept-whole .nm { color: var(--info-text); }
+.fgraph .fg-kept { grid-column: 2; justify-self: start; font-size: 11px; color: var(--info-text); }
+.fgraph .fg-kept-key { display: inline-flex; align-items: center; gap: 6px; color: var(--info-text); }
+.fgraph .fg-kept-dot { display: inline-block; width: 7px; height: 7px; transform: rotate(45deg); border-radius: 1.5px; background: var(--info); }
+.fgraph .fg-node.sel { outline: 2px solid var(--info); outline-offset: 1px; }
+/* Somebody works on the capability right now (run-flow.js liveLeaves): its frame says so, as a running step's does in the flow. */
+.fgraph .fg-node.w-running { border-color: var(--info-line); background: var(--info-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--info) 14%, transparent); }
+.fgraph .fg-node.w-planned { border-color: var(--info-line); border-style: dashed; }
+.fgraph .fg-node.w-good { border-color: color-mix(in srgb, var(--ok) 60%, var(--line)); }
+.fgraph .fg-node.w-bad, .fgraph .fg-node.w-skipped { border-color: var(--warn-line); }
+.fgraph .fg-live { grid-column: 2; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
+.fgraph .fg-live .spin { width: 10px; height: 10px; }
+.fgraph .fg-gap { grid-column: 2; font-size: 11.5px; font-weight: 600; color: var(--warn-text); }
+.fgraph .fg-live.l-running { color: var(--info-text); } .fgraph .fg-live.l-good { color: var(--ok-text); }
+.fgraph .fg-live.l-bad, .fgraph .fg-live.l-skipped { color: var(--warn-text); }
+.fgraph .fg-legend-live { margin-top: -6px; }
+.fgraph .fg-legend-live b { font-weight: 650; color: var(--ink); }
+.fgraph .fg-live-key { width: 16px; height: 11px; border-radius: 4px; border: 1.5px solid var(--line-strong); box-sizing: border-box; }
+.fgraph .fg-live-key.w-running { border-color: var(--info-line); background: var(--info-soft); }
+.fgraph .fg-live-key.w-planned { border-color: var(--info-line); border-style: dashed; }
+.fgraph .fg-live-key.w-good { border-color: var(--ok); }
+.fgraph .fg-live-key.w-bad { border-color: var(--warn-line); }
+.fgraph .fg-node.feature { padding: 2px 6px; border-color: transparent; background: transparent; font-size: 12.5px; }
+.fgraph .fg-node.feature .nm { font-weight: 400; color: var(--ink-2); }
+.fgraph .fg-list { display: grid; gap: 5px; margin: 5px 0 0; padding: 0 0 0 10px; border-left: 1px solid var(--line); list-style: none; }
+/* How the capabilities use the panel's width; no script lays them out. The top row is two blocks (run-graph.js):
+   the capabilities with none under them, as cards in a grid (.fg-plain), then the groups (.fg-cols). A capability
+   with capabilities under it is a group, at the top (.fg-col, framed) and at any depth (a li whose list holds
+   cards). Groups stand in rows that wrap. A group asks for the width of as many columns of cards as make it about
+   as wide as it is tall (from four capabilities in a list under it two columns, from nine three, from sixteen four;
+   one that holds groups, two at least) and takes its share of what its row has left in the same measure, so every
+   row is full; one that holds a group of four or more takes a row to itself. Under a group whose capabilities
+   have none of their own the cards are a grid: as many columns as fit, none narrower than 200px, the cards of a
+   row of one height.
+   The widths asked for: k columns of cards, 6px apart, are k x 206 - 6 wide; a framed group adds 25 (its frame and
+   the rule its cards hang from), a group inside a group 11 (the rule). The conditions stand in :where(), so that
+   of two rules the later one holds. No name of this sheet is read here: the trajectory page holds these styles
+   without it. */
+.fgraph .fg-cols, .fgraph .fg-list:has(> li > .fg-list > li > .fg-node.leaf) { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; }
+.fgraph .fg-list:has(> li > .fg-list > li > .fg-node.leaf) { gap: 8px 6px; }
+.fgraph .fg-cols + .fg-cols { margin-top: 10px; }
+.fgraph .fg-col { flex: 1 1 226px; }
+.fgraph .fg-col:where(:has(li:nth-child(4 of :not(.fg-trow, .fg-feat))), :has(> .fg-list > li > .fg-list > li > .fg-node.leaf)) { flex: 2 1 432px; }
+.fgraph .fg-col:where(:has(li:nth-child(9 of :not(.fg-trow, .fg-feat)))) { flex: 3 1 638px; }
+.fgraph .fg-col:where(:has(li:nth-child(16 of :not(.fg-trow, .fg-feat)))) { flex: 4 1 844px; }
+.fgraph .fg-col:where(:has(> .fg-list > li > .fg-list > li:nth-child(4 of :not(.fg-trow, .fg-feat)))) { flex-basis: 100%; }
+.fgraph .fg-list > li:where(:has(> .fg-node.leaf)) { display: flex; flex-direction: column; min-width: 0; flex: 1 1 212px; }
+.fgraph .fg-list > li:where(:has(li:nth-child(4 of :not(.fg-trow, .fg-feat))), :has(> .fg-list > li > .fg-list > li > .fg-node.leaf)) { flex: 2 1 418px; }
+.fgraph .fg-list > li:where(:has(li:nth-child(9 of :not(.fg-trow, .fg-feat)))) { flex: 3 1 624px; }
+.fgraph .fg-list > li:where(:has(li:nth-child(16 of :not(.fg-trow, .fg-feat)))) { flex: 4 1 830px; }
+.fgraph .fg-list > li:where(:has(> .fg-list > li > .fg-list > li:nth-child(4 of :not(.fg-trow, .fg-feat)))) { flex-basis: 100%; }
+/* The capabilities with none under them. At the top: cards, unframed, in a grid. Beside groups in a list: near a card's width. */
+.fgraph .fg-plain { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); align-items: stretch; gap: 6px; }
+.fgraph .fg-plain > .fg-col { display: flex; flex-direction: column; padding: 0; border: 0; border-radius: 0; background: none; }
+.fgraph .fg-list:has(> li > .fg-list > li > .fg-node.leaf) > li:has(> .fg-node.leaf):not(:has(> .fg-list > li > .fg-node.leaf)) { max-width: 340px; }
+.fgraph .fg-list:has(> li > .fg-node.leaf):not(:has(> li > .fg-list > li > .fg-node.leaf)) { grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 6px; }
+.fgraph .fg-list:has(> li > .fg-node.leaf) > :is(.fg-trow, .fg-feat) { grid-column: 1 / -1; flex: 0 0 100%; }  /* a group's own tests and behaviors: a row each */
+/* A card fills its place in the row, where no card of the row's list has anything under it (its tests, when they are shown). */
+.fgraph .fg-plain:not(:has(> .fg-col > .fg-list)) > .fg-col > .fg-node, .fgraph .fg-list:not(:has(> li > .fg-list)) > li > .fg-node.leaf { flex: 1 0 auto; }
+/* A capability's tests in the tree: one line each, its result and its name read as words. */
+.fgraph .fg-trow { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 6px; padding: 1px 6px; font-size: 12.5px; }
+.fgraph .fg-trow .sd { width: 15px; height: 15px; font-size: 10px; margin-top: 1px; }
+.fgraph .fg-tn { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.fgraph .fg-trow.s-failed .fg-tn, .fgraph .fg-trow.s-unknown .fg-tn { color: var(--bad-text); }
+.fgraph .fg-trow.s-untested .fg-tn, .fgraph .fg-trow.s-pending .fg-tn, .fgraph .fg-trow.s-retired .fg-tn { color: var(--ink-2); }
+.fgraph .fg-more { grid-column: 1 / -1; justify-self: start; font: inherit; font-size: 12px; padding: 0; border: 0; background: none; color: var(--ink-2); cursor: pointer;
+  text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+.fgraph .fg-hist { display: inline-flex; flex-wrap: wrap; gap: 2px; margin-top: 3px; }
+.fgraph .fg-hist i { width: 9px; height: 9px; border-radius: 2px; background: var(--line-strong); }
+.fgraph .fg-hist i.s-passed { background: var(--ok); }
+.fgraph .fg-hist i.s-failed { background: var(--bad); }
+.fgraph .fg-hist i.s-partial { background: var(--warn); }
+.fgraph .fg-hist i.s-pending { background: var(--info); }
+.fgraph .fg-hist i.cur { outline: 1.5px solid var(--ink); outline-offset: 1px; }
+.fgraph .fg-detail { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--panel-2); }
+.fgraph .fg-kicker { color: var(--ink-2); font-size: 12.5px; }
+.fgraph .fg-detail h4 { margin: 2px 0 4px; font-size: var(--text-6); font-weight: 600; overflow-wrap: anywhere; }
+.fgraph .fg-detail h5 { margin: 12px 0 2px; font-size: var(--text-3); font-weight: 600; }
+.fgraph .fg-detail p { margin: 4px 0; }
+.fgraph .fg-facts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 6px 0 4px; color: var(--ink-2); font-size: 12.5px; }
+.fgraph .fg-check, .fgraph .fg-files { border-top: 1px solid var(--line-2); }
+.fgraph .fg-check > summary, .fgraph .fg-files > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 0; cursor: pointer; }
+.fgraph .fg-check > summary b { overflow-wrap: anywhere; }
+.fgraph .fg-tag { padding: 1px 8px; border: 1px solid var(--line); border-radius: var(--radius-pill); background: var(--panel-3); color: var(--ink-2); font-family: var(--mono); font-size: var(--text-1); }
+.fgraph .fg-tag.warn { color: var(--warn-text); background: var(--warn-soft); border-color: var(--warn-line); }
+.fgraph .fg-count { color: var(--ink-2); font-size: 12.5px; }
+.fgraph .fg-failed { color: var(--bad-text); }
+.fgraph .fg-tests { padding: 0 0 10px 26px; }
+.fgraph .fg-file { margin-top: 6px; font-size: 12.5px; color: var(--ink-2); }
+.fgraph .fg-all > summary { margin-top: 6px; color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
+.fgraph .fg-files ul { margin: 4px 0 6px; padding-left: 18px; columns: 2 260px; column-gap: 24px; }
+.fgraph .fg-files li { break-inside: avoid; overflow-wrap: anywhere; }
+/* A check's tests in the panel: one row each, its result, its name read as words, its id, and its result in every round. */
+.fgraph .fg-tlist { list-style: none; margin: 2px 0 6px; padding: 0; }
+.fgraph .fg-tlist .fg-file { margin-top: 8px; }
+.fgraph .fg-t { display: grid; grid-template-columns: auto minmax(0, 1.6fr) minmax(0, 1fr) auto; align-items: baseline; gap: 4px 10px; padding: 4px 0;
+  border-top: 1px solid var(--line-2); font-size: 13px; }
+.fgraph .fg-t .sd { align-self: center; }
+.fgraph .fg-t-note { overflow-wrap: anywhere; }
+.fgraph .fg-t-id { color: var(--ink-3); font-family: var(--mono); font-size: var(--text-1); overflow-wrap: anywhere; }
+.fgraph .fg-t .fg-hist { grid-column: auto; margin-top: 0; align-self: center; }
+.fgraph .fg-t.s-failed .fg-t-note, .fgraph .fg-t.s-unknown .fg-t-note { color: var(--bad-text); font-weight: 600; }
+.fgraph .fg-hist i.s-unknown { background: none; border: 1.5px dashed var(--bad); }
+@media (max-width: 640px) {
+  .fgraph .fg-t { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .fgraph .fg-t-id { grid-column: 2 / -1; grid-row: 2; }
+}
+@media (max-width: 560px) {
+  .fgraph .fg-tests { padding-left: 4px; }
+}
+/* A table of the stage's detail, closed as the page opens (run-dashboard.js fold): its summary reads as the headings do. */
+.fold { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line-2); }
+.fold > summary.sub { cursor: pointer; width: fit-content; font-family: var(--mono); font-size: var(--text-1); font-weight: 500; letter-spacing: var(--label-tracking); text-transform: uppercase; color: var(--ink-3); }
+.fold > summary.sub:hover { color: var(--ink-2); }
+.fold[open] > summary.sub { margin-bottom: 8px; }
+/* A list inside an item that its reader opens (a pair's session commands, what a delivery lacks). */
+.fold-in { margin-top: 6px; font-size: 13px; }
+.fold-in > summary { cursor: pointer; width: fit-content; color: var(--ink-2); }
+.fold-lines { margin: 6px 0 0; padding: 0 0 0 18px; display: grid; gap: 2px; max-height: 320px; overflow: auto; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }

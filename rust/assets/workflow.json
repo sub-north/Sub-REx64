@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "stages": [
+    {
+      "id": "discover",
+      "en": "Discover and diagnose",
+      "zh": "发现与诊断",
+      "tools": [
+        "discover_evidence",
+        "inspect_evidence",
+        "build_code_index",
+        "plan_capabilities",
+        "build_agent_knowledge",
+        "open_input_branch",
+        "propose_contract",
+        "bind_understanding",
+        "task_doctor",
+        "try_runners",
+        "design_leaf_tests"
+      ],
+      "condition": "Static evidence has an identity. Where a structure index can be built, nanolize builds it on a copy of the commit. Plan the first manifest once as a draft and correct what its scope check names. Convert the manifest of a Python project to an external contract, or build private behavioral knowledge with source and capability-semantic bindings when the original's structure is kept; then bind the reviewed manifest to the index. Unresolved behavior stays unknown, and a run without an index says so.",
+      "condition_zh": "静态证据具有可追溯身份。能建结构索引时，由 nanolize 在该提交的副本上构建。第一版清单先按草稿规划一次，改掉范围核对指出的问题。把 Python 项目的清单转换成只固定对外约定的格式；要保留原版结构时，改为构建绑定源码与功能语义的私有行为知识；然后把审查过的清单绑定到索引。未明确的行为保留为未知；没有索引的运行会明确说明。"
+    },
+    {
+      "id": "scope",
+      "en": "Select capabilities",
+      "zh": "选择功能范围",
+      "tools": [
+        "plan_capabilities",
+        "discover_performance_claims",
+        "start_execution_review",
+        "submit_execution_review"
+      ],
+      "condition": "Default to core plus dependencies; Core features / All features are editable presets, and individual choices determine scope. No size target input is required: rewriting uses an internal advisory 50% source/configuration token target, overridable through CLI/API. The live review is served on this machine alone by default, with a working Submit; with `public=True` it is public and needs no ChatGPT sign-in. When performance acceptance is asked for, list where the project itself speaks of its performance and where it measures it, write its claims with their sources and pass them with the option; the page lists them before Submit. Explicit static exports and report snapshots remain read-only.",
+      "condition_zh": "展示完整功能图，默认选中核心及必要依赖；快捷按钮和逐项选择决定范围；网页不要求输入代码量目标。内部默认以源码与配置总 tokens 的 50% 为初始软目标，CLI/API 可以覆盖。实时审阅默认只在本机提供，带可执行的 Submit；加上 `public=True` 才公开，访问者无需 ChatGPT 登录。要求性能验收时，先找出项目自己对性能的说明和自带的基准，写成带出处的性能声明列表，随该选项交给审阅服务；提交之前页面会列出这份列表。明确选择的静态导出与报告快照保持只读。"
+    },
+    {
+      "id": "freeze",
+      "en": "Freeze the selected original contract",
+      "zh": "冻结所选原版契约",
+      "tools": [
+        "audit_check_scope",
+        "capture_capability_baseline",
+        "export_verification_bundle",
+        "export_agent_knowledge"
+      ],
+      "condition": "Audit selected coverage and mixed-check or mixed-knowledge adaptations. Freeze original behavior and the selected knowledge package (what the capability graph states, never code); require a usable output contract and passing retained original checks. Leaf tests are also validated by default (case reports, repeated runs, leaf knockouts); the job designs tests for selected leaves without a valid one (and, for leaves of C/C++, Rust and Go source it has a build shell for, for those whose tests are valid only without knockout evidence) and captures the baseline again with them; gaps are warnings unless a strict policy requires a valid test for every selected leaf.",
+      "condition_zh": "审计所选覆盖及混合检查、跨范围知识契约的适配。冻结原版行为与所选知识包（只含功能图陈述的内容，不含代码），要求可用输出契约及保留检查在原版通过。默认同时检查叶子节点测试有效性（用例报告、重复运行、叶节点敲除），为没有有效测试的选中叶节点（以及有构建外壳的 C/C++、Rust、Go 叶节点中测试有效但没有敲除证据的那些）设计测试，并带着这些测试重新采集基线；缺口只给出警告；严格模式下每个选中的叶节点都必须有有效测试。"
+    },
+    {
+      "id": "edit",
+      "en": "Rewrite the selected graph",
+      "zh": "重写所选功能图",
+      "tools": [
+        "query_agent_knowledge",
+        "execution_job_status",
+        "cancel_execution_job"
+      ],
+      "condition": "A fresh authorized runner retrieves the selected behavior knowledge in an empty authoring workspace and may read the original's source of the capabilities it works on, lent read-only for each call (never a test); it copies no code from it. Global constraints always apply; unknowns remain explicit, and original structural relationships do not prescribe the new architecture. Scope stays fixed throughout repairs. Every repair preserves types, validation, diagnostics, automatic behavior and legacy contracts; avoid material slowdowns and new configuration languages. Functionality takes priority over size: allow local code growth during repair and defer unrelated simplification until behavior acceptance.",
+      "condition_zh": "新的已授权 runner 在空的实现工作区按需查询所选行为知识，并可阅读它负责的功能的原版源码（每次调用只读借阅，从不包含测试），但不得照抄代码。全局约束始终适用，未知项明确保留，原结构关系不约束新架构；所有修复期间保持范围固定。 每轮修复保留类型、输入检查、诊断提示、自动行为和旧格式契约，避免明显变慢及自创配置语言；功能优先于代码量：修复时允许局部增码，行为验收前推迟无关精简。"
+    },
+    {
+      "id": "verify",
+      "en": "Verify and repair",
+      "zh": "验证与修复",
+      "tools": [
+        "verify_capability_scope",
+        "verify_verification_bundle",
+        "check_installation"
+      ],
+      "condition": "Live jobs and standalone verification/report entrypoints repair completed behavior failures by default, unless repair is explicitly disabled. Use an isolated candidate branch, a frozen original contract and an author that never sees a test; every author call, a repair included, may read the original's source of the capabilities it works on, the result says what was lent, and the report how much of the delivered code repeats the original; screen failed and dependency-related checks, then run all retained checks before acceptance. Deferred checks are unrun, never inherited passes. Missing repair context blocks repair explicitly. Unrun checks and flaky or failing originals stay gaps; a check the candidate times out, or cuts off at an output limit the original stayed within, counts every test the original passed there as failing. Repair stops after 3 rounds in a row without fewer failing tests, at the explicit attempt limit, at a live job's limit on behavior repairs (6 by default), when too little time remains for another author call, or with only inconclusive checks left; without another author call, the saved accepted candidate, else the one with the fewest failures, is restored once and fully verified again. With performance acceptance on (an owner's switch, off by default), a behavior-accepted candidate is also measured against the original, in one batch on one machine, on benchmarks designed and validated at freeze, and on the project's own benchmark commands that the manifest declares, for what the project itself declares about its performance (the claims of the setting and the command claims of the manifest; a project that declares neither is held to none); a slower one gets performance repairs (2 by default, counted apart from behavior repairs and optimizations), and what stays slower is delivered with the gap performance_not_preserved, never as a failure.",
+      "condition_zh": "实时任务与独立验证、报告入口默认修复已完成比较发现的行为失败，除非明确禁用。使用独立候选分支、冻结的原版契约和从不接触测试的实现方；每次作者调用（包括修复）都可以阅读它负责的功能的原版源码，交付结果会写明借阅了什么，报告会写明交付的代码与原版重合多少；先定向重测失败及依赖相关检查，再执行全部保留检查完成验收；未重测项目记为未运行，不能沿用旧版通过结果。缺少修复上下文时明确阻止修复；未运行的检查以及不稳定或失败的原版检查保留为缺口；原版通过而候选超时、或超出原版未超出的输出上限的检查，按原版在该检查中通过的全部测试计为失败。连续 3 轮失败测试数未减少、达到显式调用次数上限、达到实时任务的行为修复次数上限（默认 6 次）、剩余时间不足以再调用实现方或只剩无结论的检查时停止修复；不再调用实现方，恢复已保存的验收通过候选，否则恢复失败最少的候选，只恢复一次并重新完整验证。owner 打开性能验收时（默认关闭），行为验收通过的候选还要在冻结阶段为项目自己声明的性能（设置里的性能声明列表和清单里的命令声明；两者都没有时不做性能验收）设计并验证过的基准上、以及清单里声明的项目自有基准命令上与原版对比：两者在同一台机器的同一批次里交替运行；慢于容差的候选进入性能修复（默认最多 2 次，与行为修复、优化分开计数），仍不达标则带缺口 performance_not_preserved 交付，不算失败。"
+    },
+    {
+      "id": "simplify",
+      "en": "Preserve the accepted candidate",
+      "zh": "保留通过验收的版本",
+      "tools": [
+        "execution_job_status",
+        "cancel_execution_job",
+        "resume_execution_job"
+      ],
+      "condition": "After full behavior acceptance, preserve the generated candidate and stop size-only optimization. Functional repairs may exceed the advisory target; measured misses remain visible but do not block delivery. Existing repair, optimization and resource limits still apply.",
+      "condition_zh": "完整行为验收通过后保留生成版本，停止仅为压缩比例追加的优化。功能修复可超过软目标；如实报告实际代码量，未达比例不阻止交付。沿用功能修复、优化及资源限制。"
+    },
+    {
+      "id": "deliver",
+      "en": "Deliver or recover",
+      "zh": "交付或恢复",
+      "tools": [
+        "create_run_report",
+        "publish_report_site",
+        "report_publication_status",
+        "resume_execution_job",
+        "cleanup_execution_job",
+        "close_input_branch"
+      ],
+      "condition": "Before reporting, finish eligible default repairs or record why repair was disabled, blocked or stopped. Bind the functional report to the resulting candidate and evidence, preserving earlier failures and gaps. When repair stops before every check passes (stalled, at the attempt limit or the limit on behavior repairs, out of time, or with checks left inconclusive), the best candidate is delivered as `delivered_with_failures` with its failing tests listed for the owner only; the status is final and source-branch publication is blocked. Publish only the safe read-only site; report a public URL after anonymous verification and preserve local recovery artifacts. Separate full-original reduction from selected-footprint rewrite reduction using source/configuration tokens; shared-file and configuration attribution stays an explicit estimate. Present the native graph directly after concise independent behavior and code-size outcomes; collapse detailed measurements and repair history below it, without embedding the full report in a fixed-height iframe.",
+      "condition_zh": "生成报告前完成符合条件的默认修复，或记录禁用、阻塞、停止原因。报告绑定实际候选及其证据，保留此前失败与缺口。修复在全部检查通过前停止时（停滞、达到调用次数上限或行为修复次数上限、时间不足或留下结果不确定的检查），以 `delivered_with_failures` 交付失败最少的候选，并仅向 owner 列出其未通过的测试；该状态为最终状态，源码分支发布被阻止。仅发布安全的只读站点，经匿名访问核实才返回公开链接，并保留本地恢复材料。 用源码与配置 tokens 分开展示整体缩减和所选范围内的重构缩减；共享文件与配置的归属明确标为估算。 报告先给出独立的功能与代码量摘要，紧接原生交互图；详细测量和修复历史置于图后并折叠，不把整份报告嵌入固定高度 iframe。"
+    }
+  ]
+}

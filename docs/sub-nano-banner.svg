@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 180" role="img" aria-labelledby="title desc">
+  <title id="title">Sub Nano</title>
+  <desc id="desc">Beyond language. Driven by evidence.</desc>
+  <defs>
+    <linearGradient id="silver" x2="0" y2="1"><stop stop-color="#f5f6fb"/><stop offset=".55" stop-color="#c9c9d5"/><stop offset="1" stop-color="#a4a3b5"/></linearGradient>
+    <linearGradient id="purple"><stop stop-color="#0a090d"/><stop offset="1" stop-color="#261735"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="178" rx="18" fill="url(#purple)" stroke="#634b78"/>
+  <rect x="40" y="41" width="3" height="98" rx="1.5" fill="#9b80b3"/>
+  <text x="66" y="98" font-family="Segoe UI, sans-serif" font-size="60" font-weight="700" fill="url(#silver)">Sub Nano</text>
+  <text x="70" y="132" font-family="Segoe UI, sans-serif" font-size="22" fill="#e0dce8">Beyond language. Driven by evidence.</text>
+</svg>

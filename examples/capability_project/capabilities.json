@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "name": "Word-count capability example",
+  "goal": "Keep word counting and shared normalization; allow optional Markdown output to retire.",
+  "capabilities": [
+    {
+      "id": "app", "label": "Text analysis", "parent": null, "required": true,
+      "description": "Container for the supported text workflows.", "paths": [], "depends_on": []
+    },
+    {
+      "id": "core", "label": "Word counting", "parent": "app", "required": true,
+      "description": "Count normalized words with an inclusive minimum frequency.",
+      "paths": ["core.py"], "depends_on": ["shared"], "evidence": ["core.py", "tests/check_core.py"]
+    },
+    {
+      "id": "shared", "label": "Shared normalization", "parent": "app",
+      "description": "Unicode tokenization used by both workflows.",
+      "paths": ["shared.py"], "depends_on": [], "evidence": ["shared.py", "tests/check_shared.py"]
+    },
+    {
+      "id": "report", "label": "Markdown reporting", "parent": "app",
+      "description": "Optional ranked report with summary, percentages, and truncation.",
+      "paths": ["report.py"], "depends_on": ["shared"], "evidence": ["report.py", "tests/check_report.py"]
+    }
+  ],
+  "checks": [
+    {
+      "name": "original-counting", "argv": ["python", "-B", "tests/check_core.py"],
+      "capabilities": ["core"], "role": "original", "compare": "exit",
+      "inputs": ["tests/check_core.py"], "timeout": 20
+    },
+    {
+      "name": "original-normalization", "argv": ["python", "-B", "tests/check_shared.py"],
+      "capabilities": ["shared"], "role": "original", "compare": "exit",
+      "inputs": ["tests/check_shared.py"], "timeout": 20
+    },
+    {
+      "name": "original-reporting", "argv": ["python", "-B", "tests/check_report.py"],
+      "capabilities": ["report"], "role": "original", "compare": "exit",
+      "inputs": ["tests/check_report.py"], "timeout": 20
+    }
+  ]
+}
