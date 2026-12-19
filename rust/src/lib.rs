@@ -19,5 +19,6 @@ pub mod prompts_ext;
 pub mod runners;
 pub mod runtime_ext;
 pub mod scope_ext;
+pub mod sky_server;
 pub mod subberry;
 pub mod verification;

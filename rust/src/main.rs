@@ -110,6 +110,10 @@ fn run() -> Result<()> {
             println!("{}", sub_nano_rust::scope_ext::run_scope_ext_cli(&args)?);
             Ok(())
         }
+        "sky" => {
+            sub_nano_rust::sky_server::run_sky_cli(rest)?;
+            Ok(())
+        }
         "autofa" => {
             println!("{}", sub_nano_rust::autofa::run_autofa_cli(rest)?);
             Ok(())
