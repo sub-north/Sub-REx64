@@ -60,6 +60,7 @@ pub struct SkyServerConfig {
     pub project: String,
     pub plan_path: Option<PathBuf>,
     pub state_path: Option<PathBuf>,
+    pub graph_path: Option<PathBuf>,
     pub gate_path: Option<PathBuf>,
     pub zword_path: Option<PathBuf>,
     pub cards_path: Option<PathBuf>,
@@ -75,6 +76,7 @@ impl Default for SkyServerConfig {
             project: "Sub-REx64".to_string(),
             plan_path: None,
             state_path: None,
+            graph_path: None,
             gate_path: None,
             zword_path: None,
             cards_path: None,
@@ -243,7 +245,9 @@ fn build_plan_payload(plan_path: Option<&Path>) -> Result<Value> {
     Ok(json!({
         "schema_version": 1,
         "available": true,
-        "phase": "job",
+        // Use "live" (not "job") so run-overview.js re-checks /api/plan when files change on disk.
+        // The client compares JSON.stringify before mutating state, so unchanged polls cause zero flicker.
+        "phase": "live",
         "name": plan.get("name").and_then(Value::as_str).unwrap_or("Sub-REx64"),
         "goal": plan.get("goal").and_then(Value::as_str).unwrap_or("Whole-binary RE & orchestration"),
         "manifest_sha256": manifest_sha256,
@@ -270,6 +274,49 @@ fn read_live_state(state_path: Option<&Path>) -> Option<Value> {
     serde_json::from_str::<Value>(&raw).ok()
 }
 
+fn read_autofa_cards(cards_path: Option<&Path>) -> Vec<Value> {
+    let Some(cpath) = cards_path else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(cpath) else {
+        return Vec::new();
+    };
+    if raw.trim_start().starts_with('[') {
+        serde_json::from_str(&raw).unwrap_or_default()
+    } else {
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+}
+
+fn build_graph_payload(graph_path: Option<&Path>) -> (String, String) {
+    let Some(path) = graph_path else {
+        let body = r#"{"schema_version":1,"available":false,"version":"empty","nodes":[],"checks":[],"rounds":[]}"#.to_string();
+        return ("empty".to_string(), body);
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        let body = r#"{"schema_version":1,"available":false,"version":"missing","nodes":[],"checks":[],"rounds":[]}"#.to_string();
+        return ("missing".to_string(), body);
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        let body = r#"{"schema_version":1,"available":false,"version":"invalid","nodes":[],"checks":[],"rounds":[]}"#.to_string();
+        return ("invalid".to_string(), body);
+    };
+    let version = sha256_hex(raw.as_bytes())[..16].to_string();
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("schema_version").or_insert_with(|| json!(1));
+        obj.entry("available").or_insert_with(|| json!(true));
+        obj.insert("version".to_string(), json!(version));
+        obj.entry("nodes").or_insert_with(|| json!([]));
+        obj.entry("checks").or_insert_with(|| json!([]));
+        obj.entry("rounds").or_insert_with(|| json!([]));
+    }
+    let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    (version, body)
+}
+
 fn build_run_payload(cfg: &SkyServerConfig, plan: &Value) -> Value {
     let cap_count = plan
         .get("capabilities")
@@ -279,7 +326,7 @@ fn build_run_payload(cfg: &SkyServerConfig, plan: &Value) -> Value {
     let stage_defs = json!([
         {"id": "discover", "title": "Discover", "role": "verifier"},
         {"id": "scope", "title": "Select scope", "role": "verifier"},
-        {"id": "baseline", "title": "Freeze baseline", "role": "verifier"},
+        {"id": "freeze", "title": "Freeze baseline", "role": "verifier"},
         {"id": "rewrite", "title": "Rewrite", "role": "author"},
         {"id": "verify", "title": "Verify", "role": "verifier"},
         {"id": "deliver", "title": "Deliver", "role": "verifier"}
@@ -332,7 +379,7 @@ fn build_catalog_payload() -> Value {
         "stages": [
             {"id": "discover", "title": "Discover", "role": "verifier", "does": "Map binaries, symbols, and capabilities"},
             {"id": "scope", "title": "Select scope", "role": "verifier", "does": "Owner picks target mechanics"},
-            {"id": "baseline", "title": "Freeze baseline", "role": "verifier", "does": "Capture verifiable original vectors"},
+            {"id": "freeze", "title": "Freeze baseline", "role": "verifier", "does": "Capture verifiable original vectors"},
             {"id": "rewrite", "title": "Rewrite", "role": "author", "does": "Generate Rust/C++ candidates"},
             {"id": "verify", "title": "Verify", "role": "verifier", "does": "Recompile and run behavior + benchmark gates"},
             {"id": "deliver", "title": "Deliver", "role": "verifier", "does": "Auto-select fastest verified combo"}
@@ -358,7 +405,41 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
         .and_then(|j| j.get("status"))
         .and_then(Value::as_str)
         .unwrap_or("idle");
+    let worker_note = live
+        .as_ref()
+        .and_then(|v| v.get("job"))
+        .and_then(|j| {
+            j.get("pause")
+                .and_then(|p| p.get("note"))
+                .or_else(|| j.get("delivery").and_then(|d| d.get("summary")))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let counters = live
+        .as_ref()
+        .and_then(|v| v.get("progress"))
+        .and_then(|p| p.get("counters"));
+    let caps_verified = counters
+        .and_then(|c| c.get("capabilities_verified"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let caps_failed = counters
+        .and_then(|c| c.get("capabilities_failed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let cards = read_autofa_cards(cfg.cards_path.as_deref());
+    let recent_errors: Vec<String> = cards
+        .iter()
+        .take(6)
+        .map(|c| {
+            let id = c.get("card_id").and_then(Value::as_str).unwrap_or("card");
+            let kind = c.get("fault_kind").and_then(Value::as_str).unwrap_or("unknown");
+            let sum = c.get("summary").and_then(Value::as_str).unwrap_or("");
+            format!("[{kind}] {id}: {sum}")
+        })
+        .collect();
     let has_plan = cfg.plan_path.as_ref().is_some_and(|p| p.is_file());
+    let has_graph = cfg.graph_path.as_ref().is_some_and(|p| p.is_file());
     let has_zword = cfg.zword_path.as_ref().is_some_and(|p| p.is_file());
     let has_gate = cfg.gate_path.as_ref().is_some_and(|p| p.is_file());
     let snapshot = HarnessSnapshot {
@@ -373,35 +454,35 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
                 role: "orchestrator".into(),
                 active: 0,
                 queued: 0,
-                completed: 0,
-                failed: 0,
+                completed: caps_verified,
+                failed: caps_failed,
             },
             RoleStatus {
                 role: "pe_engine (zword)".into(),
                 active: 0,
                 queued: 0,
-                completed: 0,
-                failed: 0,
+                completed: if has_zword { 1 } else { 0 },
+                failed: cards.len(),
             },
             RoleStatus {
                 role: "static_scan".into(),
                 active: 0,
                 queued: 0,
-                completed: 0,
+                completed: if has_plan { 1 } else { 0 },
                 failed: 0,
             },
             RoleStatus {
                 role: "heavy_build".into(),
                 active: 0,
                 queued: 0,
-                completed: 0,
+                completed: if has_gate { 1 } else { 0 },
                 failed: 0,
             },
             RoleStatus {
                 role: "reviewer (autofa)".into(),
                 active: 0,
                 queued: 0,
-                completed: 0,
+                completed: cards.len(),
                 failed: 0,
             },
         ],
@@ -411,6 +492,15 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
                 state: if has_plan { "loaded" } else { "absent" }.into(),
                 detail: cfg
                     .plan_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "none".into()),
+            },
+            StageStatus {
+                name: "graph_file".into(),
+                state: if has_graph { "loaded" } else { "absent" }.into(),
+                detail: cfg
+                    .graph_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| "none".into()),
@@ -436,11 +526,13 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
             StageStatus {
                 name: "worker_loop".into(),
                 state: worker_status.into(),
-                detail: if live.is_some() {
-                    "backed by --state file".into()
-                } else {
-                    "no worker running (static read-only files only)".into()
-                },
+                detail: worker_note.unwrap_or_else(|| {
+                    if live.is_some() {
+                        "backed by --state file".into()
+                    } else {
+                        "no worker running (static read-only files only)".into()
+                    }
+                }),
             },
         ],
         budget: BudgetStatus {
@@ -478,7 +570,7 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
         },
         pc,
         pending_approvals: Vec::new(),
-        recent_errors: Vec::new(),
+        recent_errors,
     };
 
     let mut session = A2uiSession::new();
@@ -547,34 +639,21 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
         }
     }
 
-    if let Some(cpath) = &cfg.cards_path
-        && cpath.is_file()
-    {
-        let raw = fs::read_to_string(cpath)?;
-        let cards: Vec<Value> = if raw.trim_start().starts_with('[') {
-            serde_json::from_str(&raw).unwrap_or_default()
-        } else {
-            raw.lines()
-                .filter(|l| !l.trim().is_empty())
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .collect()
-        };
-        for (i, c) in cards.into_iter().take(6).enumerate() {
-            let ev: Vec<String> = c
-                .get("evidence_lines")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let ev_refs: Vec<&str> = ev.iter().map(String::as_str).collect();
-            for line in autofa_failure_card_surface(
-                &format!("autofa-card-{i}"),
-                c.get("card_id").and_then(Value::as_str).unwrap_or("card"),
-                c.get("fault_kind").and_then(Value::as_str).unwrap_or("unknown"),
-                c.get("summary").and_then(Value::as_str).unwrap_or(""),
-                &ev_refs,
-            ) {
-                let _ = session.apply(&line);
-            }
+    for (i, c) in cards.into_iter().take(6).enumerate() {
+        let ev: Vec<String> = c
+            .get("evidence_lines")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let ev_refs: Vec<&str> = ev.iter().map(String::as_str).collect();
+        for line in autofa_failure_card_surface(
+            &format!("autofa-card-{i}"),
+            c.get("card_id").and_then(Value::as_str).unwrap_or("card"),
+            c.get("fault_kind").and_then(Value::as_str).unwrap_or("unknown"),
+            c.get("summary").and_then(Value::as_str).unwrap_or(""),
+            &ev_refs,
+        ) {
+            let _ = session.apply(&line);
         }
     }
 
@@ -679,7 +758,10 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
 <aside id="rex-dock" aria-label="Sub-REx64 Generative UI">
   <div id="rex-dock-head">
     <strong>&#9889; {safe_title} &middot; Generative UI (A2UI v0.9.1)</strong>
-    <button id="rex-dock-close" type="button">Close</button>
+    <div style="display:flex;gap:6px">
+      <button id="rex-dock-refresh" type="button" style="background:transparent;color:#c4b5fd;border:1px solid rgba(167,139,250,.35);border-radius:6px;padding:4px 10px;cursor:pointer;">Refresh</button>
+      <button id="rex-dock-close" type="button">Close</button>
+    </div>
   </div>
   <div id="rex-dock-body"><div class="rex-card">Loading live snapshot&hellip;</div></div>
 </aside>
@@ -688,11 +770,16 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
   const btn = document.getElementById('rex-dock-btn');
   const dock = document.getElementById('rex-dock');
   const close = document.getElementById('rex-dock-close');
+  const refresh = document.getElementById('rex-dock-refresh');
   const body = document.getElementById('rex-dock-body');
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
-  const toggle = () => {{ dock.classList.toggle('open'); if (dock.classList.contains('open')) load(); }};
+  let pollId = 0;
+  const startPoll = () => {{ if (!pollId) pollId = setInterval(() => {{ if (dock.classList.contains('open')) load(); }}, 5000); }};
+  const stopPoll = () => {{ if (pollId) {{ clearInterval(pollId); pollId = 0; }} }};
+  const toggle = () => {{ dock.classList.toggle('open'); if (dock.classList.contains('open')) {{ load(); startPoll(); }} else {{ stopPoll(); }} }};
   btn.addEventListener('click', toggle);
-  close.addEventListener('click', () => dock.classList.remove('open'));
+  close.addEventListener('click', () => {{ dock.classList.remove('open'); stopPoll(); }});
+  refresh.addEventListener('click', load);
   async function load() {{
     try {{
       const res = await fetch('/api/a2ui', {{ cache: 'no-store' }});
@@ -710,7 +797,7 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
       </div></div>`);
       if (Array.isArray(s.stages)) {{
         parts.push(`<div class="rex-card"><h3>Loaded Files &amp; Worker</h3><div class="rex-kv">` +
-          s.stages.map(st => `<span>${{esc(st.name)}}</span><span>${{esc(st.state)}}</span>`).join('') +
+          s.stages.map(st => `<span>${{esc(st.name)}}</span><span>${{esc(st.state)}}${{st.name === 'worker_loop' && st.detail ? ' — ' + esc(st.detail) : ''}}</span>`).join('') +
           `</div></div>`);
       }}
       if (Array.isArray(b.lanes)) {{
@@ -720,13 +807,24 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
       }}
       if (Array.isArray(s.roles)) {{
         parts.push(`<div class="rex-card"><h3>Roles</h3>` +
-          s.roles.map(r => `<span class="rex-pill">${{esc(r.role)}}: ${{esc(r.active)}} active</span>`).join('') +
+          s.roles.map(r => `<span class="rex-pill">${{esc(r.role)}}: ${{esc(r.active)}} active · ${{esc(r.completed)}} ok · ${{esc(r.failed)}} fail</span>`).join('') +
+          `</div>`);
+      }}
+      if (Array.isArray(s.recent_errors) && s.recent_errors.length) {{
+        parts.push(`<div class="rex-card"><h3>Recent Real Failures (AutoFA)</h3>` +
+          s.recent_errors.map(e => `<pre class="rex-pre">${{esc(e)}}</pre>`).join('') +
           `</div>`);
       }}
       for (const sf of (data.surfaces || [])) {{
         const dm = sf.dataModel || {{}};
         let inner = `<div class="rex-card"><h3>A2UI &middot; ${{esc(sf.surfaceId)}}</h3>`;
+        if (dm.fault_kind || dm.card_id) {{
+          inner += `<div class="rex-kv" style="margin-bottom:6px"><span>Card</span><span>${{esc(dm.card_id || sf.surfaceId)}}</span><span>Fault</span><span>${{esc(dm.fault_kind || 'unknown')}}</span></div>`;
+        }}
         if (dm.summary) inner += `<div>${{esc(dm.summary)}}</div>`;
+        if (Array.isArray(dm.evidence_lines) && dm.evidence_lines.length) {{
+          inner += `<pre class="rex-pre">${{esc(dm.evidence_lines.join('\n'))}}</pre>`;
+        }}
         if (dm.binary_name) inner += `<div class="rex-kv" style="margin-top:6px"><span>Binary</span><span>${{esc(dm.binary_name)}}</span></div>`;
         if (Array.isArray(dm.exports) && dm.exports.length) {{
           inner += `<div style="margin-top:6px">` + dm.exports.map(e => `<span class="rex-pill">${{esc(e)}}</span>`).join('') + `</div>`;
@@ -787,14 +885,30 @@ fn build_state(cfg: &SkyServerConfig) -> Result<SkyState> {
     })
 }
 
-fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn write_http_with_etag(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    etag: Option<&str>,
+    head_only: bool,
+    body: &[u8],
+) {
+    let etag_line = etag
+        .map(|v| format!("ETag: \"{v}\"\r\n"))
+        .unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{etag_line}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
+    if !head_only && !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
     let _ = stream.flush();
+}
+
+fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    write_http_with_etag(stream, status, content_type, None, false, body);
 }
 
 fn handle_request(mut stream: TcpStream, state: &SkyState) {
@@ -803,17 +917,23 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
         return;
     }
-    // Drain headers up to blank line.
+    let mut if_none_match: Option<String> = None;
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
             break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.trim().eq_ignore_ascii_case("if-none-match")
+        {
+            if_none_match = Some(v.trim().trim_matches('"').to_string());
         }
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/");
+    let head_only = method == "HEAD";
 
     if method != "GET" && method != "HEAD" {
         write_http(
@@ -826,16 +946,20 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
     }
 
     match path {
-        "/" | "/index.html" => write_http(
+        "/" | "/index.html" => write_http_with_etag(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
+            None,
+            head_only,
             state.index_html.as_bytes(),
         ),
-        "/detail" | "/run-dashboard.html" => write_http(
+        "/detail" | "/run-dashboard.html" => write_http_with_etag(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
+            None,
+            head_only,
             state.detail_html.as_bytes(),
         ),
         "/api/run" => {
@@ -843,31 +967,70 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
                 .unwrap_or_else(|_| json!({"schema_version": 1, "available": false}));
             let body = serde_json::to_string(&build_run_payload(&state.cfg, &plan))
                 .unwrap_or_else(|_| "{}".to_string());
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            write_http_with_etag(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                head_only,
+                body.as_bytes(),
+            );
         }
         "/api/plan" => {
             let body = build_plan_payload(state.cfg.plan_path.as_deref())
                 .and_then(|v| Ok(serde_json::to_string(&v)?))
                 .unwrap_or_else(|e| json!({"schema_version": 1, "available": false, "error": e.to_string()}).to_string());
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            write_http_with_etag(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                head_only,
+                body.as_bytes(),
+            );
         }
-        "/api/catalog" => write_http(
+        "/api/catalog" => write_http_with_etag(
             &mut stream,
             "200 OK",
             "application/json; charset=utf-8",
+            None,
+            head_only,
             state.api_catalog.as_bytes(),
         ),
-        "/api/graph" => write_http(
-            &mut stream,
-            "200 OK",
-            "application/json; charset=utf-8",
-            br#"{"schema_version":1,"available":false,"version":"1","nodes":[],"edges":[]}"#,
-        ),
+        "/api/graph" => {
+            let (version, body) = build_graph_payload(state.cfg.graph_path.as_deref());
+            if if_none_match.as_deref() == Some(version.as_str()) {
+                write_http_with_etag(
+                    &mut stream,
+                    "304 Not Modified",
+                    "application/json; charset=utf-8",
+                    Some(&version),
+                    true,
+                    b"",
+                );
+            } else {
+                write_http_with_etag(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    Some(&version),
+                    head_only,
+                    body.as_bytes(),
+                );
+            }
+        }
         "/api/a2ui" => {
             let body = build_a2ui_payload(&state.cfg)
                 .and_then(|v| Ok(serde_json::to_string(&v)?))
                 .unwrap_or_else(|e| json!({"schema_version": "v0.9.1", "error": e.to_string()}).to_string());
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
+            write_http_with_etag(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                head_only,
+                body.as_bytes(),
+            );
         }
         "/favicon.ico" => write_http(&mut stream, "204 No Content", "image/x-icon", b""),
         other => {
@@ -875,7 +1038,14 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
             if let Some((_, ctype)) = ALLOWED_ASSETS.iter().find(|(n, _)| *n == name) {
                 let file_path = state.cfg.assets_dir.join(name);
                 match fs::read(&file_path) {
-                    Ok(bytes) => write_http(&mut stream, "200 OK", ctype, &bytes),
+                    Ok(bytes) => write_http_with_etag(
+                        &mut stream,
+                        "200 OK",
+                        ctype,
+                        None,
+                        head_only,
+                        &bytes,
+                    ),
                     Err(_) => write_http(
                         &mut stream,
                         "404 Not Found",
@@ -950,6 +1120,10 @@ pub fn run_sky_cli(args: &[String]) -> Result<String> {
                 i += 1;
                 cfg.state_path = Some(PathBuf::from(args.get(i).context("--state requires a path")?));
             }
+            "--graph" => {
+                i += 1;
+                cfg.graph_path = Some(PathBuf::from(args.get(i).context("--graph requires a path")?));
+            }
             "--gate" => {
                 i += 1;
                 cfg.gate_path = Some(PathBuf::from(args.get(i).context("--gate requires a path")?));
@@ -964,7 +1138,7 @@ pub fn run_sky_cli(args: &[String]) -> Result<String> {
             }
             "--help" | "-h" => {
                 return Ok(
-                    "usage: sky [--host 127.0.0.1] [--port 8787] [--title NAME] [--plan plan.json] [--gate result.json] [--zword summary.json] [--cards cards.jsonl] [--assets dir]"
+                    "usage: sky [--host 127.0.0.1] [--port 8787] [--title NAME] [--plan plan.json] [--state state.json] [--graph graph.json] [--gate result.json] [--zword summary.json] [--cards cards.jsonl] [--assets dir]"
                         .to_string(),
                 );
             }
@@ -995,6 +1169,7 @@ mod tests {
             project: "Sub-REx64 Test".into(),
             plan_path: None,
             state_path: None,
+            graph_path: None,
             gate_path: None,
             zword_path: None,
             cards_path: None,
@@ -1022,6 +1197,108 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 200 OK"), "{route}: {resp}");
         }
         srv.join().expect("join");
+    }
+
+    #[test]
+    fn serves_graph_with_etag_304_live_plan_and_autofa_errors() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let plan_path = tmp.join("plan.json");
+        let graph_path = tmp.join("graph.json");
+        let cards_path = tmp.join("cards.jsonl");
+        fs::write(
+            &plan_path,
+            r#"{"name":"T","capabilities":[{"id":"a","label":"A","parent":null,"files":["a.rs"]}]}"#,
+        )
+        .expect("plan");
+        fs::write(
+            &graph_path,
+            r#"{"available":true,"job_id":"j1","nodes":[{"id":"a","parent":null,"label":"A","in_scope":true}],"checks":[{"name":"c1","capabilities":["a"],"group":"retained","baseline":"passed","tests_total":2}],"rounds":[{"id":"r1","complete":true,"partial_rewrite":true,"status":"checks_passed","checks":{"c1":{"status":"passed"}}}]}"#,
+        )
+        .expect("graph");
+        fs::write(
+            &cards_path,
+            r#"{"card_id":"panic-1","fault_kind":"HarnessFault","summary":"boom","evidence_lines":["line 1"]}"#,
+        )
+        .expect("cards");
+
+        let cfg = SkyServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            assets_dir,
+            title: "Test".into(),
+            project: "Test".into(),
+            plan_path: Some(plan_path),
+            state_path: None,
+            graph_path: Some(graph_path),
+            gate_path: None,
+            zword_path: None,
+            cards_path: Some(cards_path),
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_request(stream, &st);
+                }
+            }
+        });
+
+        // 1. /api/graph returns 200 + ETag + real version & nodes
+        let mut s = TcpStream::connect(addr).expect("connect");
+        write!(s, "GET /api/graph HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let gv: Value = serde_json::from_str(body).expect("graph json");
+        let ver = gv["version"].as_str().expect("version");
+        assert_eq!(gv["available"], true);
+        assert_eq!(gv["nodes"].as_array().unwrap().len(), 1);
+        assert!(resp.contains(&format!("ETag: \"{ver}\"")));
+
+        // 2. If-None-Match returns 304 Not Modified
+        let mut s = TcpStream::connect(addr).expect("connect");
+        write!(
+            s,
+            "GET /api/graph HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"{ver}\"\r\n\r\n"
+        )
+        .expect("write");
+        let mut resp304 = String::new();
+        s.read_to_string(&mut resp304).expect("read");
+        assert!(resp304.starts_with("HTTP/1.1 304 Not Modified"), "{resp304}");
+
+        // 3. /api/plan returns phase "live" so client refreshes edits
+        let mut s = TcpStream::connect(addr).expect("connect");
+        write!(s, "GET /api/plan HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+        let mut resp_plan = String::new();
+        s.read_to_string(&mut resp_plan).expect("read");
+        let pv: Value = serde_json::from_str(resp_plan.split("\r\n\r\n").nth(1).unwrap_or("")).expect("plan json");
+        assert_eq!(pv["phase"], "live");
+
+        // 4. /api/a2ui includes AutoFA card in recent_errors & surfaces
+        let mut s = TcpStream::connect(addr).expect("connect");
+        write!(s, "GET /api/a2ui HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+        let mut resp_a2ui = String::new();
+        s.read_to_string(&mut resp_a2ui).expect("read");
+        let av: Value = serde_json::from_str(resp_a2ui.split("\r\n\r\n").nth(1).unwrap_or("")).expect("a2ui json");
+        let errs = av["snapshot"]["recent_errors"].as_array().expect("recent_errors");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].as_str().unwrap().contains("panic-1"));
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
