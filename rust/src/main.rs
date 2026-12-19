@@ -127,6 +127,10 @@ fn run() -> Result<()> {
             Ok(())
         }
         "chat" => sub_nano_rust::engine_loop::run_chat_cli(rest),
+        "serve-run" => {
+            println!("{}", sub_nano_rust::run_control::serve_cli(rest)?);
+            Ok(())
+        }
         "workflow" => print_embedded("workflow.json", include_str!("../assets/workflow.json")),
         "scope-audit" => scope_audit(rest),
         _ => Err(anyhow!("unsupported command: {command}")),

@@ -1,40 +1,47 @@
 ﻿# Sub-REx64
 
-**One native Rust, agent-facing RE & multi-agent orchestration harness.**
+**Native Rust reverse-engineering & multi-agent brick-wall orchestration desktop app (`gpui-kit`) + headless controller (`sub-nano-rust`).**
 
-Built on top of the verified Python-free `sub-nano-rust` foundation (`7634764`) by fusing:
-- **PE engine bridge** (`rust/src/pe_engine.rs`) — typed wrapper over received `zword` (`rewrite/x64-pe` @ `5655908`, untouched source)
-- **Native SubNano gate & selector** (`rust/src/pe_gate.rs`, `rust/src/pe_bench.rs`) — evidence-driven Rust/C++ auto-selection (`original`/`rust`/`cpp`), `selection_table.inc`, and live 4-way Windows Job Object benchmark runner (zero `unsafe` Rust)
-- **Separate PE MCP namespace & CLI** (`rust/src/pe_tools.rs`, `serve-pe`, `pe`) — 8 `pe_*` tools preserving Nanolize's 51-tool contract & digest (`86d44433067e9d6d315844ef14e35788f0ea18c60383eb4071199ad978db88c4`)
-- **SubBerry orchestration kernel** (`rust/src/subberry.rs`) — 5 primitives (sessions, threads, calls, ports, immutable history), 9-step pre-exec gate, `Outcome::Unknown` crash receipts, 34-entry pattern router, and host-calibrated concurrency lanes
-- **Single viewer + A2UI `v0.9.1` generative UI** (`rust/src/a2ui.rs`, `rust/src/harness.rs`) — built-in live basics (roles/counts, stages, PC stats, budgets/lanes) + schema-validated dynamic panels for Zword, PE gate, AutoFA cards, and config forms
-- **AutoFA failure learning loop** (`rust/src/autofa.rs`) — preflight shortcut screen, 8 deterministic detectors, model/harness/env/grader taxonomy, trajectory efficiency diff, and SHA-256 deduplicated failure-card bank
-- **Option A Nanolize extensions** (`rust/src/prompts_ext.rs`, `rust/src/runtime_ext.rs`, `rust/src/scope_ext.rs`) — 471 prompts / 9 real roles (`show`/`find`/`check`/`role`), cross-process lock, budgeted retry/repair loop (never blind-retries `Unknown`), Git worktree/checkpoint helpers, and native multi-language codegraph (`codegraph build`/`check`)
+## Highlights
 
-## Verified state
+- **Native Desktop UI (`app/sub-rex64-gpui`)** — pure Rust + `gpui-kit` (zero browser/WebView/HTML/JS, no console window on Windows release builds):
+  - **3-Phase Nanolize Workflow:**
+    1. Build the complete connected capability graph up front on a background thread with live progress LEDs (`Zword`, `ILSpy`, `Controller`, `Workers`):
+       `Root Project -> Binary/DLL Hubs -> C# Namespaces / Classes / Memory Pages -> Functions` with real `callers` / `callees` edges.
+    2. `Discovered` ≠ `Selected` — nothing runs until you click a target/hub and trigger an action.
+    3. Execute only your selected scope with `[Isolated Test Wall]` vs `[Single-Pass]`, `[Leaf-First]`, `[Verify]`, and `[Berry Guard]`.
+  - **Built-in `.NET` & Multi-Binary Router (`binary_router.rs`)** — PE CLR header & `.NET` single-file bundle detection, automatic `ilspycmd --bundle-entry` unpacking, namespace grouping, sibling type dependency edges, and Zword native PE sweeps attached inside each owning DLL hub.
+  - **Progressive Graph & Semantic Zoom (`progressive_graph.rs`)** — paged hierarchy navigation (`1..=100` nodes/frame) tested to `150k+` nodes with `1.55x`/`0.64x` zoom drill-in/out.
+  - **Scrollable Worker Control Drawer (`W0..W63`)** — 1-click full presets (`All: Helium · Low`, `All: Carbon · High`, global `low` / `med` / `high` reasoning, persisted `ui-prefs.json`).
+  - **Lightweight `400ms` Native PC Telemetry (`telemetry.rs`)** — direct Windows APIs (`GetSystemTimes`, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceExW`) + dynamic `nvml.dll` (zero subprocesses, zero console flashes).
+- **Brick-Wall Controller Backend (`rust/src/run_control.rs`)** — `serve-run` controller with:
+  - Per-node `binary_path` routing (multi-binary folder runs decompile each DLL against its own binary)
+  - Durable claims (`claimed_by`, `verified_result`), `Stage::Discovered`, `PipelineMode` (`isolated_wall` / `single_pass`), `leaf_first`, `verify_enabled`, and `berry_guard`
+  - Parallel `FreezeChecks` (Test Designer) ∥ `Rewrite` (Author) behind the brick wall, gated `Verify` (sanitized feedback only), and `Deliver`
+- **Model Registry (`agents.example.json`)** — copy to `agents.json` and configure your preferred CLI agents, models, and reasoning levels. Ollama is never auto-started.
 
-- **Tests:** `168` lib + `17` bin = **`185/185` passing** (`cargo test --release --manifest-path rust/Cargo.toml`), zero new crates, zero `unsafe` in new modules
-- **Nanolize contract:** `51` operations, exact digest `86d44433067e9d6d315844ef14e35788f0ea18c60383eb4071199ad978db88c4`
-- **Frozen checks (via `candidate/rust` @ `496ccb9`):** **10/10 passed**, budget met (`1,493,500` vs `9,516,565` baseline, target `4,758,282`). Note: overall status reported `unverified` solely due to `environment_changed` (`PATH` updated from `tbrze` to `G4mer`).
-- **Live 4-way PE benchmark (Windows x64, pinned single core):** all 4 builds **6/6 functions, 33/33 vectors PASS**; selection `original: 0, rust: 2, cpp: 4`; Ultra `0.0904 s` vs Original `0.6066 s` (**6.7x faster**), `3.45 MiB` vs `5.13 MiB`, `774,656 B` vs `39,587,840 B` (**51x smaller**)
-- **SubBerry lane benchmark (i9-14900KF, 32 logical threads):** `1,000` waiting sessions admitted & serialized in **`2.75 ms`**, `421 B/session`, `backpressure_verified: true`
-- **Zero JS/Python runtime at execution.**
+## Quick Start
 
-## Build & quick start
-
+### 1. Build Backend Controller
 ```powershell
 cargo build --release --manifest-path rust/Cargo.toml
-$bin = ".\rust\target\release\sub-nano-rust.exe"
-
-& $bin identity --json
-& $bin serve-pe
-& $bin pe fixture-check
-& $bin pe-bench run --work .\bench-out --warmups 1 --trials 3
-& $bin harness questions
-& $bin harness bench-lanes --sessions 1000
-& $bin harness dashboard --out .\dashboard.html --title "Sub-REx64"
-& $bin prompts check --json
-& $bin codegraph build .\rust\src --out .\codegraph.json
 ```
 
-Origin: anchored from `sub-nano-rust` commit `8df5073` (28/51 Nanolize MCP tools wired + 8 separate `pe_*` tools). License: Apache-2.0.
+### 2. Build Native Desktop App
+*(Update the `gpui-kit` path in `app/sub-rex64-gpui/Cargo.toml` to your local `gpui-kit` checkout.)*
+```powershell
+cargo +nightly-2026-10-08-x86_64-pc-windows-msvc build --release --manifest-path app/sub-rex64-gpui/Cargo.toml
+```
+
+### 3. Run Unit Tests
+```powershell
+cargo test --release --manifest-path rust/Cargo.toml run_control
+cargo +nightly-2026-10-08-x86_64-pc-windows-msvc test --release --manifest-path app/sub-rex64-gpui/Cargo.toml
+```
+
+## External Tools
+- **Zword** (native PE discovery & decompilation) — set `ZWORD_BIN` or put `zword.exe` on `PATH` (uses owner-only store `~/.zword`).
+- **ILSpy CLI** (`.NET` / single-file bundle unpacking) — `dotnet tool install -g ilspycmd`.
+
+## License
+Apache-2.0 — see [LICENSE](LICENSE).

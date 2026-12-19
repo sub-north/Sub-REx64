@@ -17,6 +17,7 @@ pub mod pe_engine;
 pub mod pe_gate;
 pub mod pe_tools;
 pub mod prompts_ext;
+pub mod run_control;
 pub mod runners;
 pub mod runtime_ext;
 pub mod scope_ext;

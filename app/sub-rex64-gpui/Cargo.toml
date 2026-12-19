@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "sub-rex64-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui-kit = { path = "C:/Users/G4mer/Desktop/SubAgent Skills/gpui-kit-main/crates/kit", default-features = false, features = ["gpui-pre", "component", "assets"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
