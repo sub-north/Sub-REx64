@@ -7,6 +7,7 @@ use rustpython_parser::Parse;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -834,6 +835,522 @@ fn compiled_cases(language: &str, kind: &str, text: &str) -> Option<Vec<String>>
         "go" => Some(go_cases(kind, text)),
         "rust" => Some(rust_cases(kind, text)),
         _ => None,
+    }
+}
+
+// --- compiled source import/include/use extraction ---------------------------------------------
+
+fn line_offsets(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(pos, _)| pos + 1))
+        .collect()
+}
+
+fn line_of_offset(offsets: &[usize], offset: usize) -> u64 {
+    match offsets.binary_search(&offset) {
+        Ok(idx) => (idx + 1) as u64,
+        Err(idx) => idx.max(1) as u64,
+    }
+}
+
+fn blank_range(out: &mut [u8], start: usize, end: usize) {
+    let len = out.len();
+    for byte in out.iter_mut().take(end.min(len)).skip(start.min(len)) {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+/// Strip C/C++ `//`, `/* ... */` comments and raw string literal interiors while preserving
+/// `#include "..."` string literals and exact line numbers.
+fn cpp_strip_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let size = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut index = 0;
+    while index < size {
+        if bytes[index] == b'/' && index + 1 < size && bytes[index + 1] == b'/' {
+            let start = index;
+            index += 2;
+            while index < size && bytes[index] != b'\n' {
+                index += 1;
+            }
+            blank_range(&mut out, start, index);
+        } else if bytes[index] == b'/' && index + 1 < size && bytes[index + 1] == b'*' {
+            let start = index;
+            index += 2;
+            let mut end = size;
+            while index + 1 < size {
+                if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+                    index += 2;
+                    end = index;
+                    break;
+                }
+                index += 1;
+            }
+            blank_range(&mut out, start, end);
+            index = end;
+        } else if bytes[index] == b'R' && index + 1 < size && bytes[index + 1] == b'"' {
+            let delim_start = index + 2;
+            let mut d = delim_start;
+            while d < size && bytes[d] != b'(' && bytes[d] != b'\n' && d - delim_start <= 16 {
+                d += 1;
+            }
+            if d < size && bytes[d] == b'(' {
+                let mut closer = Vec::with_capacity(d - delim_start + 2);
+                closer.push(b')');
+                closer.extend_from_slice(&bytes[delim_start..d]);
+                closer.push(b'"');
+                let body_start = d + 1;
+                let mut body_end = size;
+                let mut next = size;
+                if let Some(pos) = text[body_start..]
+                    .find(std::str::from_utf8(&closer).unwrap_or(")\""))
+                {
+                    body_end = body_start + pos;
+                    next = body_end + closer.len();
+                }
+                blank_range(&mut out, body_start, body_end);
+                index = next;
+            } else {
+                index += 1;
+            }
+        } else if bytes[index] == b'"' || bytes[index] == b'\'' {
+            let quote = bytes[index];
+            index += 1;
+            while index < size && bytes[index] != quote && bytes[index] != b'\n' {
+                if bytes[index] == b'\\' && index + 1 < size {
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            if index < size && bytes[index] == quote {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+fn extract_cpp_imports(text: &str) -> Vec<ImportRow> {
+    static INCLUDE_RE: OnceLock<Regex> = OnceLock::new();
+    let regex = INCLUDE_RE.get_or_init(|| {
+        Regex::new(r#"^[ \t]*#[ \t]*include[ \t]*(?:"([^"]+)"|<([^>]+)>)"#)
+            .expect("cpp include regex")
+    });
+    let live = cpp_live(&cpp_strip_comments(text));
+    let mut imports = Vec::new();
+    for (idx, line) in live.split('\n').enumerate() {
+        if let Some(caps) = regex.captures(line)
+            && let Some(target) = caps.get(1).or_else(|| caps.get(2))
+        {
+            let module = target.as_str().trim();
+            if !module.is_empty() {
+                imports.push(ImportRow {
+                    module: module.to_owned(),
+                    lineno: (idx + 1) as u64,
+                    conditional: false,
+                });
+            }
+        }
+    }
+    imports
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn extract_go_imports(text: &str) -> Vec<ImportRow> {
+    let (view, strings) = go_view(text);
+    let offsets = line_offsets(text);
+    let bytes = view.as_bytes();
+    let size = bytes.len();
+    let mut imports = Vec::new();
+    let mut i = 0usize;
+    while i < size {
+        if bytes[i..].starts_with(b"import")
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.'))
+            && (i + 6 >= size || !is_ident_byte(bytes[i + 6]))
+        {
+            let mut j = i + 6;
+            while j < size && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < size && bytes[j] == b'(' {
+                j += 1;
+                while j < size && bytes[j] != b')' {
+                    if matches!(bytes[j], b'"' | b'`') {
+                        let quote = bytes[j];
+                        if let Some(Some(path)) = strings.get(&j)
+                            && !path.is_empty()
+                        {
+                            imports.push(ImportRow {
+                                module: path.clone(),
+                                lineno: line_of_offset(&offsets, j),
+                                conditional: false,
+                            });
+                        }
+                        j += 1;
+                        while j < size && bytes[j] != quote {
+                            if quote == b'"' && bytes[j] == b'\n' {
+                                break;
+                            }
+                            if quote == b'"' && bytes[j] == b'\\' && j + 1 < size {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if j < size && bytes[j] == quote {
+                            j += 1;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = if j < size { j + 1 } else { j };
+                continue;
+            }
+            // Optional single-import alias: ident, `_`, or `.`
+            if j < size && (bytes[j] == b'.' || bytes[j] == b'_' || bytes[j].is_ascii_alphabetic()) {
+                j += 1;
+                while j < size && is_ident_byte(bytes[j]) {
+                    j += 1;
+                }
+                while j < size && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+            }
+            if j < size && matches!(bytes[j], b'"' | b'`') {
+                let quote = bytes[j];
+                if let Some(Some(path)) = strings.get(&j)
+                    && !path.is_empty()
+                {
+                    imports.push(ImportRow {
+                        module: path.clone(),
+                        lineno: line_of_offset(&offsets, j),
+                        conditional: false,
+                    });
+                }
+                j += 1;
+                while j < size && bytes[j] != quote {
+                    if quote == b'"' && bytes[j] == b'\n' {
+                        break;
+                    }
+                    if quote == b'"' && bytes[j] == b'\\' && j + 1 < size {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if j < size && bytes[j] == quote {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            i += 6;
+        } else {
+            i += 1;
+        }
+    }
+    imports
+}
+
+fn rust_tok_text<'a>(text: &'a str, tok: &RustTok) -> &'a str {
+    text.get(tok.start..tok.end).unwrap_or("")
+}
+
+fn rust_join_prefix(text: &str, toks: &[RustTok]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for tok in toks {
+        match tok.kind {
+            RustTokKind::Word => {
+                let word = rust_tok_text(text, tok);
+                if word == "as" {
+                    break;
+                }
+                parts.push(word);
+            }
+            RustTokKind::Punct => {
+                let p = rust_tok_text(text, tok);
+                if p == "*" {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    parts.join("::")
+}
+
+fn expand_rust_use_tokens(text: &str, toks: &[RustTok]) -> Vec<String> {
+    let mut depth = 0usize;
+    let mut open = None;
+    let mut close = None;
+    for (idx, tok) in toks.iter().enumerate() {
+        if tok.kind == RustTokKind::Punct {
+            match rust_tok_text(text, tok) {
+                "{" => {
+                    if depth == 0 && open.is_none() {
+                        open = Some(idx);
+                    }
+                    depth += 1;
+                }
+                "}" => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0 && open.is_some() {
+                            close = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(open_idx) = open else {
+        let joined = rust_join_prefix(text, toks);
+        return if joined.is_empty() {
+            Vec::new()
+        } else {
+            vec![joined]
+        };
+    };
+    let close_idx = close.unwrap_or(toks.len());
+    let prefix = rust_join_prefix(text, &toks[..open_idx]);
+    let inner = toks.get(open_idx + 1..close_idx).unwrap_or(&[]);
+    let mut parts: Vec<&[RustTok]> = Vec::new();
+    let mut start = 0usize;
+    let mut inner_depth = 0usize;
+    for (idx, tok) in inner.iter().enumerate() {
+        if tok.kind == RustTokKind::Punct {
+            match rust_tok_text(text, tok) {
+                "{" => inner_depth += 1,
+                "}" => inner_depth = inner_depth.saturating_sub(1),
+                "," if inner_depth == 0 => {
+                    parts.push(&inner[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.push(&inner[start..]);
+    let mut out = Vec::new();
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        if part.len() == 1
+            && part[0].kind == RustTokKind::Punct
+            && rust_tok_text(text, &part[0]) == "*"
+        {
+            continue;
+        }
+        if part[0].kind == RustTokKind::Word
+            && rust_tok_text(text, &part[0]) == "self"
+            && (part.len() == 1
+                || (part[1].kind == RustTokKind::Word && rust_tok_text(text, &part[1]) == "as"))
+        {
+            if !prefix.is_empty() {
+                out.push(prefix.clone());
+            }
+            continue;
+        }
+        for item in expand_rust_use_tokens(text, part) {
+            if prefix.is_empty() {
+                out.push(item);
+            } else {
+                out.push(format!("{prefix}::{item}"));
+            }
+        }
+    }
+    out
+}
+
+fn extract_rust_imports(text: &str) -> Vec<ImportRow> {
+    let tokens = rust_tokens(text);
+    let offsets = line_offsets(text);
+    let mut imports = Vec::new();
+    let len = tokens.len();
+    let mut i = 0usize;
+    let mut at_item_start = true;
+    let mut pending_cfg = false;
+
+    while i < len {
+        let tok = &tokens[i];
+        let word = rust_tok_text(text, tok);
+
+        if tok.kind == RustTokKind::Punct && word == "#" {
+            let mut j = i + 1;
+            let inner_attr = j < len
+                && tokens[j].kind == RustTokKind::Punct
+                && rust_tok_text(text, &tokens[j]) == "!";
+            if inner_attr {
+                j += 1;
+            }
+            if j < len
+                && tokens[j].kind == RustTokKind::Punct
+                && rust_tok_text(text, &tokens[j]) == "["
+            {
+                if !inner_attr
+                    && j + 1 < len
+                    && tokens[j + 1].kind == RustTokKind::Word
+                    && rust_tok_text(text, &tokens[j + 1]) == "cfg"
+                {
+                    pending_cfg = true;
+                }
+                let mut depth = 1usize;
+                j += 1;
+                while j < len && depth > 0 {
+                    if tokens[j].kind == RustTokKind::Punct {
+                        match rust_tok_text(text, &tokens[j]) {
+                            "[" => depth += 1,
+                            "]" => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                at_item_start = true;
+                continue;
+            }
+        }
+
+        if at_item_start && tok.kind == RustTokKind::Word && word == "pub" {
+            i += 1;
+            if i < len
+                && tokens[i].kind == RustTokKind::Punct
+                && rust_tok_text(text, &tokens[i]) == "("
+            {
+                let mut depth = 1usize;
+                i += 1;
+                while i < len && depth > 0 {
+                    if tokens[i].kind == RustTokKind::Punct {
+                        match rust_tok_text(text, &tokens[i]) {
+                            "(" => depth += 1,
+                            ")" => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if at_item_start && tok.kind == RustTokKind::Word {
+            let lineno = line_of_offset(&offsets, tok.start);
+            match word {
+                "use" => {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < len
+                        && !(tokens[end].kind == RustTokKind::Punct
+                            && rust_tok_text(text, &tokens[end]) == ";")
+                    {
+                        end += 1;
+                    }
+                    let expanded = expand_rust_use_tokens(text, &tokens[start..end]);
+                    for module in expanded {
+                        imports.push(ImportRow {
+                            module,
+                            lineno,
+                            conditional: pending_cfg,
+                        });
+                    }
+                    pending_cfg = false;
+                    at_item_start = true;
+                    i = if end < len { end + 1 } else { end };
+                    continue;
+                }
+                "mod" => {
+                    if i + 2 < len
+                        && tokens[i + 1].kind == RustTokKind::Word
+                        && tokens[i + 2].kind == RustTokKind::Punct
+                        && rust_tok_text(text, &tokens[i + 2]) == ";"
+                    {
+                        let name = rust_tok_text(text, &tokens[i + 1]).to_owned();
+                        imports.push(ImportRow {
+                            module: name,
+                            lineno,
+                            conditional: pending_cfg,
+                        });
+                        pending_cfg = false;
+                        at_item_start = true;
+                        i += 3;
+                        continue;
+                    }
+                    pending_cfg = false;
+                    at_item_start = false;
+                    i += 1;
+                    continue;
+                }
+                "extern" => {
+                    if i + 2 < len
+                        && tokens[i + 1].kind == RustTokKind::Word
+                        && rust_tok_text(text, &tokens[i + 1]) == "crate"
+                        && tokens[i + 2].kind == RustTokKind::Word
+                    {
+                        let name = rust_tok_text(text, &tokens[i + 2]).to_owned();
+                        let mut end = i + 3;
+                        while end < len
+                            && !(tokens[end].kind == RustTokKind::Punct
+                                && rust_tok_text(text, &tokens[end]) == ";")
+                        {
+                            end += 1;
+                        }
+                        imports.push(ImportRow {
+                            module: name,
+                            lineno,
+                            conditional: pending_cfg,
+                        });
+                        pending_cfg = false;
+                        at_item_start = true;
+                        i = if end < len { end + 1 } else { end };
+                        continue;
+                    }
+                    pending_cfg = false;
+                    at_item_start = false;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    pending_cfg = false;
+                    at_item_start = false;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        if tok.kind == RustTokKind::Punct && matches!(word, ";" | "{" | "}") {
+            at_item_start = true;
+            pending_cfg = false;
+        } else {
+            at_item_start = false;
+            pending_cfg = false;
+        }
+        i += 1;
+    }
+
+    imports
+}
+
+fn extract_compiled_imports(language: &str, text: &str) -> Vec<ImportRow> {
+    match language {
+        "rust" | "rs" => extract_rust_imports(text),
+        "cpp" | "c" | "cc" | "h" | "hpp" | "cxx" | "hh" | "hxx" => extract_cpp_imports(text),
+        "go" => extract_go_imports(text),
+        _ => Vec::new(),
     }
 }
 
@@ -1732,6 +2249,17 @@ fn lexical_absolute(base: &Path, value: &str) -> PathBuf {
     parts.iter().collect()
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn input_path(root: &Path, value: &str) -> ScopeResult<String> {
     let joined = if windows_absolute(value) {
         PathBuf::from(value)
@@ -1752,7 +2280,7 @@ fn input_path(root: &Path, value: &str) -> ScopeResult<String> {
     for part in relative.components() {
         current.push(part);
         if let Ok(meta) = fs::symlink_metadata(&current)
-            && (meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0)
+            && is_symlink_or_reparse(&meta)
         {
             let rel = relative.to_string_lossy().replace('\\', "/");
             return err(format!("Verification inputs cannot follow symlinks: {rel}"));
@@ -1857,7 +2385,10 @@ struct PyModule {
 enum ParsedSource {
     Py(PyModule),
     Es(EsModule),
-    Compiled { cases: Option<Vec<String>> },
+    Compiled {
+        cases: Option<Vec<String>>,
+        imports: Vec<ImportRow>,
+    },
 }
 
 fn parse_source(text: &str, source: &str) -> ScopeResult<ParsedSource> {
@@ -1871,6 +2402,7 @@ fn parse_source(text: &str, source: &str) -> ScopeResult<ParsedSource> {
     if let Some((language, kind)) = designed(source) {
         return Ok(ParsedSource::Compiled {
             cases: compiled_cases(language, kind, text),
+            imports: extract_compiled_imports(language, text),
         });
     }
     if is_node_source(source) {
@@ -2803,7 +3335,7 @@ fn extract_imports(parsed: &ParsedSource, node_id: &str) -> ScopeResult<Vec<Impo
             }
             Ok(module.imports.clone())
         }
-        ParsedSource::Compiled { cases } => {
+        ParsedSource::Compiled { cases, imports } => {
             if let Some(selector) = node_id.split_once("::").map(|(_, selector)| selector)
                 && let Some(cases) = cases
                 && !cases.iter().any(|name| name == selector)
@@ -2812,7 +3344,7 @@ fn extract_imports(parsed: &ParsedSource, node_id: &str) -> ScopeResult<Vec<Impo
                     "Declared test node is not statically defined in its source: {node_id}"
                 ));
             }
-            Ok(Vec::new())
+            Ok(imports.clone())
         }
     }
 }
@@ -3509,8 +4041,27 @@ fn two() {}
         for name in ["cpp-old", "go-old", "rust-old", "compiled-argv"] {
             let check = check_named(&result, name);
             assert_eq!(check["status"], "inspected", "{name}");
-            assert_eq!(check["imports"], json!([]), "{name}");
         }
+        let cpp_imports = check_named(&result, "cpp-old")["imports"]
+            .as_array()
+            .expect("cpp imports");
+        assert_eq!(cpp_imports.len(), 1);
+        assert_eq!(cpp_imports[0]["module"], "nanolize.h");
+        assert_eq!(cpp_imports[0]["lineno"], 1);
+        let go_imports = check_named(&result, "go-old")["imports"]
+            .as_array()
+            .expect("go imports");
+        assert_eq!(go_imports.len(), 2);
+        assert_eq!(go_imports[0]["module"], "testing");
+        assert_eq!(go_imports[0]["lineno"], 2);
+        assert_eq!(check_named(&result, "rust-old")["imports"], json!([]));
+        let argv_imports: Vec<&str> = check_named(&result, "compiled-argv")["imports"]
+            .as_array()
+            .expect("compiled argv imports")
+            .iter()
+            .filter_map(|v| v["module"].as_str())
+            .collect();
+        assert_eq!(argv_imports, vec!["testing", "nanolize.h"]);
         assert_eq!(
             check_named(&result, "compiled-argv")["test_nodes"],
             json!(["tests/foo_test.go", "tests/test_old.cpp"])
@@ -3573,5 +4124,119 @@ fn two() {}
             "../outside.cpp".into(),
         ])
         .is_none());
+    }
+
+    #[test]
+    fn compiled_imports_extract_rust_cpp_go_and_ignore_comments() {
+        let rust_src = r##"// use fake::line_comment;
+/* nested /* block */ use fake::block_comment; */
+#![allow(unused)]
+use std::collections::{HashMap, BTreeSet as Set, self, *};
+pub(crate) use crate::engine::Runner;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+pub mod helper;
+mod inline_mod {
+    use super::inner;
+}
+extern crate alloc;
+extern crate serde as sd;
+extern "C" fn c_abi() {}
+fn sample() {
+    let _s = "use fake::in_string; mod fake; extern crate fake;";
+    let _r = r#"use fake::in_raw;"#;
+}
+"##;
+        let rust_imports: Vec<(String, u64, bool)> = extract_compiled_imports("rust", rust_src)
+            .into_iter()
+            .map(|r| (r.module, r.lineno, r.conditional))
+            .collect();
+        assert_eq!(
+            rust_imports,
+            vec![
+                ("std::collections::HashMap".to_owned(), 4, false),
+                ("std::collections::BTreeSet".to_owned(), 4, false),
+                ("std::collections".to_owned(), 4, false),
+                ("crate::engine::Runner".to_owned(), 5, false),
+                ("std::os::unix::fs::MetadataExt".to_owned(), 7, true),
+                ("helper".to_owned(), 8, false),
+                ("super::inner".to_owned(), 10, false),
+                ("alloc".to_owned(), 12, false),
+                ("serde".to_owned(), 13, false),
+            ]
+        );
+
+        let cpp_src = r#"// #include "ignored_line.h"
+/* #include "ignored_block.h" */
+#include "local/header.hpp"
+#include <vector>
+#  include   "spaced.h" // trailing comment
+/* lead */ #include "after_comment.h"
+#if 0
+#include "dead_branch.h"
+#endif
+const char* raw = R"(
+#include "inside_raw_string.h"
+)";
+"#;
+        let cpp_imports: Vec<(String, u64)> = extract_compiled_imports("cpp", cpp_src)
+            .into_iter()
+            .map(|r| (r.module, r.lineno))
+            .collect();
+        assert_eq!(
+            cpp_imports,
+            vec![
+                ("local/header.hpp".to_owned(), 3),
+                ("vector".to_owned(), 4),
+                ("spaced.h".to_owned(), 5),
+                ("after_comment.h".to_owned(), 6),
+            ]
+        );
+        assert_eq!(
+            extract_compiled_imports("c", "#include \"c_mod.h\"\n")
+                .into_iter()
+                .map(|r| r.module)
+                .collect::<Vec<_>>(),
+            vec!["c_mod.h"]
+        );
+        assert_eq!(
+            extract_compiled_imports("hpp", "#include <memory>\n")
+                .into_iter()
+                .map(|r| r.module)
+                .collect::<Vec<_>>(),
+            vec!["memory"]
+        );
+
+        let go_src = r#"package example
+// import "ignored/line"
+/* import "ignored/block" */
+import "fmt"
+import alias "example.com/single"
+import (
+    "os"
+    // "ignored/grouped"
+    /* "ignored/grouped_block" */
+    _ "net/http/pprof"
+    . "math"
+    raw `example.com/raw`
+)
+const text = "import \"ignored/string\""
+var imported = 1
+"#;
+        let go_imports: Vec<(String, u64)> = extract_compiled_imports("go", go_src)
+            .into_iter()
+            .map(|r| (r.module, r.lineno))
+            .collect();
+        assert_eq!(
+            go_imports,
+            vec![
+                ("fmt".to_owned(), 4),
+                ("example.com/single".to_owned(), 5),
+                ("os".to_owned(), 7),
+                ("net/http/pprof".to_owned(), 10),
+                ("math".to_owned(), 11),
+                ("example.com/raw".to_owned(), 12),
+            ]
+        );
     }
 }

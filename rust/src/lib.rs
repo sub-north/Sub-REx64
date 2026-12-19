@@ -6,6 +6,7 @@
 
 pub mod a2ui;
 pub mod autofa;
+pub mod engine_loop;
 pub mod harness;
 pub mod job_runtime;
 pub mod live_runtime;

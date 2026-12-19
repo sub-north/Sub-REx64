@@ -40,13 +40,16 @@
 //! - `assets` / `caches`: declared directories are validated before execution (must exist, be
 //!   real directories and not symbolic links; invalid paths refuse with `execution_failed`);
 //!   valid paths are recorded in `enforcement_notices` and not mounted into the working tree.
-//! - `scenario`: shape is validated; a scenario check runs its command directly with output
-//!   comparison and records an enforcement notice. `compare_scenario_document` exposes the
-//!   native `runners::compare_scenarios` JSON scenario comparison helper, but run_check does
-//!   not replace a scenario check's command with the JSON scenario runner.
+//! - `scenario`: shape is validated; when `RunOptions::scenario_file` is supplied, `run_check`
+//!   executes `compare_scenario_document` (`runners::load_scenarios_file` +
+//!   `runners::compare_scenarios`) and records pass/fail and JSON output. Otherwise it runs the
+//!   command directly with output comparison and records an enforcement notice.
+//! - `run_junit_check`: reads current and baseline JUnit XML files and wires
+//!   `runners::parse_junit_xml`, `runners::summarize_junit_cases`, and
+//!   `runners::compare_junit_baseline` into a structured JSON parity/regression report.
 //!
 //! Still to wire in later layers: manifest capability-id membership, filesystem validation
-//! of `test_nodes` paths and inputs, JUnit/scenario/compiled runners inside run_check, real
+//! of `test_nodes` paths and inputs, compiled runners inside run_check, real
 //! runtime provenance auditing (import interception), OS confinement/sandboxing, and
 //! process-group/descendant tree termination.
 
@@ -1435,6 +1438,10 @@ pub struct RunOptions {
     /// When true, a check requesting the default `bwrap` sandbox is refused with
     /// `execution_failed` instead of running directly with an enforcement notice.
     pub strict_sandbox: bool,
+    /// Optional JSON scenario document path. When `Some` on a check with `scenario == true`,
+    /// `run_check` executes `compare_scenario_document` against this file instead of running
+    /// the check command directly.
+    pub scenario_file: Option<PathBuf>,
 }
 
 impl Default for RunOptions {
@@ -1451,6 +1458,7 @@ impl Default for RunOptions {
             available_gpus: None,
             bwrap_available: None,
             strict_sandbox: false,
+            scenario_file: None,
         }
     }
 }
@@ -1522,6 +1530,12 @@ impl RunOptions {
     /// Refuse checks requesting the default `bwrap` sandbox when confinement cannot be applied.
     pub fn with_strict_sandbox(mut self, strict_sandbox: bool) -> Self {
         self.strict_sandbox = strict_sandbox;
+        self
+    }
+
+    /// Supply a recorded JSON scenario document path for `run_check` when `check.scenario == true`.
+    pub fn with_scenario_file(mut self, scenario_file: impl Into<PathBuf>) -> Self {
+        self.scenario_file = Some(scenario_file.into());
         self
     }
 }
@@ -2646,7 +2660,7 @@ pub fn run_check(check: &CheckDefinition, options: &RunOptions) -> RunResult {
             Err(error) => return refusal_result(format!("caches: {}", error.message())),
         }
     }
-    if check.scenario {
+    if check.scenario && options.scenario_file.is_none() {
         notices.push(
             "scenario: scenario metadata is validated but no separate scenario harness is applied; the command runs directly with output comparison"
                 .to_string(),
@@ -2688,6 +2702,57 @@ pub fn run_check(check: &CheckDefinition, options: &RunOptions) -> RunResult {
             }
         }
     }
+    if check.scenario {
+        if let Some(scenario_path) = &options.scenario_file {
+            let started = Instant::now();
+            match compare_scenario_document(scenario_path, &options.cwd) {
+                Ok(report) => {
+                    notices.push(format!(
+                        "scenario: executed JSON scenario comparison against {} ({})",
+                        scenario_path.display(),
+                        report.status
+                    ));
+                    let payload = match serde_json::to_vec(&report) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            let mut failed = refusal_result(format!(
+                                "scenario: failed to serialize report: {error}"
+                            ));
+                            failed.enforcement_notices = notices;
+                            return failed;
+                        }
+                    };
+                    return RunResult {
+                        status: if report.passed {
+                            RunStatus::Passed
+                        } else {
+                            RunStatus::Failed
+                        },
+                        exit_code: Some(if report.passed { 0 } else { 1 }),
+                        duration_seconds: round_seconds(started.elapsed()),
+                        output_truncated: false,
+                        descendants_held_output: false,
+                        stdout: StreamCapture::new(payload),
+                        stderr: StreamCapture::empty(),
+                        error: if report.passed {
+                            None
+                        } else {
+                            Some(format!(
+                                "scenario: {}/{} case(s) regressed",
+                                report.failed_cases, report.total
+                            ))
+                        },
+                        enforcement_notices: notices,
+                    };
+                }
+                Err(error) => {
+                    let mut refused = refusal_result(format!("scenario: {}", error.message()));
+                    refused.enforcement_notices = notices;
+                    return refused;
+                }
+            }
+        }
+    }
     let mut resolved = options.clone();
     resolved.stdin = check
         .stdin
@@ -2710,7 +2775,8 @@ pub fn run_check(check: &CheckDefinition, options: &RunOptions) -> RunResult {
 
 /// Compare a recorded JSON scenario document through the native `crate::runners` scenario
 /// runner (`load_scenarios_file` + `compare_scenarios`), returning its report or a validation/
-/// execution error. This helper does not alter `run_check`'s direct command execution.
+/// execution error. When `RunOptions::scenario_file` is set on a check with `scenario == true`,
+/// `run_check` delegates to this helper automatically.
 pub fn compare_scenario_document(
     baseline_path: &Path,
     base_dir: &Path,
@@ -2719,6 +2785,47 @@ pub fn compare_scenario_document(
         .map_err(|error| CheckError::new(format!("{error:#}")))?;
     crate::runners::compare_scenarios(&document, base_dir)
         .map_err(|error| CheckError::new(format!("{error:#}")))
+}
+
+/// Parse current and baseline JUnit XML files and compare case outcomes through the native
+/// `crate::runners` JUnit helpers (`parse_junit_xml`, `summarize_junit_cases`, and
+/// `compare_junit_baseline`), returning a structured JSON report.
+pub fn run_junit_check(xml_path: &Path, baseline_xml_path: &Path) -> anyhow::Result<Value> {
+    use anyhow::Context;
+
+    let current_xml = std::fs::read_to_string(xml_path)
+        .with_context(|| format!("reading JUnit XML report {}", xml_path.display()))?;
+    let baseline_xml = std::fs::read_to_string(baseline_xml_path).with_context(|| {
+        format!(
+            "reading baseline JUnit XML report {}",
+            baseline_xml_path.display()
+        )
+    })?;
+    let current_cases = crate::runners::parse_junit_xml(&current_xml)
+        .with_context(|| format!("parsing JUnit XML report {}", xml_path.display()))?;
+    let baseline_cases = crate::runners::parse_junit_xml(&baseline_xml).with_context(|| {
+        format!(
+            "parsing baseline JUnit XML report {}",
+            baseline_xml_path.display()
+        )
+    })?;
+    let current_summary = crate::runners::summarize_junit_cases(&current_cases);
+    let baseline_summary = crate::runners::summarize_junit_cases(&baseline_cases);
+    let comparison = crate::runners::compare_junit_baseline(&baseline_cases, &current_cases);
+    let status = if comparison.passed {
+        "passed"
+    } else {
+        "regressed"
+    };
+    Ok(json!({
+        "passed": comparison.passed,
+        "status": status,
+        "xml_path": xml_path.display().to_string(),
+        "baseline_xml_path": baseline_xml_path.display().to_string(),
+        "baseline_summary": baseline_summary,
+        "current_summary": current_summary,
+        "comparison": comparison,
+    }))
 }
 
 /// One repeated run's record, mirroring `verification._repeat_record`.
@@ -4636,6 +4743,157 @@ mod tests {
             "{}",
             error.message()
         );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn run_junit_check_detects_parity_and_regression() {
+        let directory = temp_dir("junit-check");
+        let baseline_path = directory.join("baseline.xml");
+        let parity_path = directory.join("parity.xml");
+        let regressed_path = directory.join("regressed.xml");
+        let malformed_path = directory.join("malformed.xml");
+
+        let baseline_xml = crate::runners::write_junit_xml(
+            "demo",
+            &[
+                crate::runners::JUnitCase::new("suite", "ok", crate::runners::CaseOutcome::Passed),
+                crate::runners::JUnitCase::new(
+                    "suite",
+                    "breaks",
+                    crate::runners::CaseOutcome::Passed,
+                ),
+            ],
+        );
+        let parity_xml = crate::runners::write_junit_xml(
+            "demo",
+            &[
+                crate::runners::JUnitCase::new("suite", "ok", crate::runners::CaseOutcome::Passed),
+                crate::runners::JUnitCase::new(
+                    "suite",
+                    "breaks",
+                    crate::runners::CaseOutcome::Passed,
+                ),
+                crate::runners::JUnitCase::new(
+                    "suite",
+                    "added",
+                    crate::runners::CaseOutcome::Passed,
+                ),
+            ],
+        );
+        let mut regressed_case =
+            crate::runners::JUnitCase::new("suite", "breaks", crate::runners::CaseOutcome::Failed);
+        regressed_case.message = Some("boom".to_string());
+        let regressed_xml = crate::runners::write_junit_xml(
+            "demo",
+            &[
+                crate::runners::JUnitCase::new("suite", "ok", crate::runners::CaseOutcome::Passed),
+                regressed_case,
+            ],
+        );
+
+        std::fs::write(&baseline_path, baseline_xml.as_bytes()).expect("write baseline xml");
+        std::fs::write(&parity_path, parity_xml.as_bytes()).expect("write parity xml");
+        std::fs::write(&regressed_path, regressed_xml.as_bytes()).expect("write regressed xml");
+        std::fs::write(&malformed_path, b"<testsuite><testcase").expect("write malformed xml");
+
+        let parity = run_junit_check(&parity_path, &baseline_path).expect("junit parity check");
+        assert_eq!(parity["passed"], json!(true));
+        assert_eq!(parity["status"], json!("passed"));
+        assert_eq!(parity["baseline_summary"]["total"], json!(2));
+        assert_eq!(parity["current_summary"]["total"], json!(3));
+        assert_eq!(parity["comparison"]["regressed"], json!([]));
+        assert_eq!(parity["comparison"]["new_cases"].as_array().map(Vec::len), Some(1));
+
+        let regressed =
+            run_junit_check(&regressed_path, &baseline_path).expect("junit regression check");
+        assert_eq!(regressed["passed"], json!(false));
+        assert_eq!(regressed["status"], json!("regressed"));
+        assert_eq!(regressed["current_summary"]["failed"], json!(1));
+        assert_eq!(regressed["comparison"]["regressed"][0]["key"], json!("suite::breaks"));
+
+        assert!(run_junit_check(&malformed_path, &baseline_path).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn run_check_executes_scenario_file_when_configured() {
+        let directory = temp_dir("scenario-wired");
+        let argv = if cfg!(windows) {
+            vec![
+                "cmd".to_string(),
+                "/C".to_string(),
+                "echo ok & rem fake.py".to_string(),
+            ]
+        } else {
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo ok # fake.py".to_string(),
+            ]
+        };
+        let check = parse_one(json!({
+            "name": "scenario-wired",
+            "argv": argv,
+            "compare": "output",
+            "scenario": true,
+            "sandbox": "none",
+            "timeout": 10
+        }));
+
+        let case_argv = if cfg!(windows) {
+            json!(["cmd", "/C", "exit 0"])
+        } else {
+            json!(["sh", "-c", "exit 0"])
+        };
+        let pass_path = directory.join("pass.json");
+        std::fs::write(
+            &pass_path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "name": "wired-pass",
+                "cases": [{
+                    "name": "ok",
+                    "argv": case_argv.clone(),
+                    "expected": {"status": "passed", "exit_code": 0}
+                }]
+            }))
+            .expect("write pass scenario"),
+        )
+        .expect("persist pass scenario");
+        let passed = run_check(&check, &RunOptions::new(&directory).with_scenario_file(&pass_path));
+        assert_eq!(passed.status, RunStatus::Passed, "{:?}", passed.error);
+        assert_eq!(passed.exit_code, Some(0));
+        assert!(passed
+            .enforcement_notices
+            .iter()
+            .any(|n| n.contains("executed JSON scenario comparison")));
+        let report_json: Value = serde_json::from_slice(&passed.stdout.bytes).expect("report json");
+        assert_eq!(report_json["operation"], json!("scenario_compare"));
+        assert_eq!(report_json["passed"], json!(true));
+
+        let fail_path = directory.join("fail.json");
+        std::fs::write(
+            &fail_path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "name": "wired-fail",
+                "cases": [{
+                    "name": "bad-exit",
+                    "argv": case_argv,
+                    "expected": {"status": "passed", "exit_code": 7}
+                }]
+            }))
+            .expect("write fail scenario"),
+        )
+        .expect("persist fail scenario");
+        let failed = run_check(&check, &RunOptions::new(&directory).with_scenario_file(&fail_path));
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert_eq!(failed.exit_code, Some(1));
+        assert!(failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("1/1 case(s) regressed")));
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

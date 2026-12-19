@@ -3,7 +3,8 @@ use crate::snapshot::Repo;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
+use sub_nano_rust::scope_ext::{StructureIndex, SymbolEntry, load_index};
 
 const CLASSES: [&str; 10] = [
     "kept_uses_removed",
@@ -2992,7 +2993,10 @@ fn says(report: &Value, name: &str) -> bool {
 }
 
 fn remedies_report(report: &Value) -> Value {
-    let without = report.get("index").and_then(Value::as_str) != Some("read");
+    let without = !matches!(
+        report.get("index").and_then(Value::as_str),
+        Some("read") | Some("structure-index")
+    );
     let mut said = Map::new();
     for name in CLASSES {
         if !says(report, name) {
@@ -3299,4 +3303,531 @@ fn build_report(root: &Path, plan: &Value, repo: &Repo) -> Result<Value, String>
         .unwrap()
         .insert("remedies".into(), remedies);
     Ok(value)
+}
+
+fn normalize_index_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+/// Attempt to load a `scope_ext::StructureIndex` referenced by `manifest.understanding`.
+///
+/// Accepts either a plain path string or an object carrying `"path"`, `"index_path"`, or
+/// `"structure_index"`. Rejects relative parent traversal (`..`) and returns `None` when
+/// no valid index file is bound.
+pub fn try_load_bound_index(root: &Path, plan: &Value) -> Option<StructureIndex> {
+    let understanding = plan.get("manifest")?.get("understanding")?;
+    let raw_path = understanding
+        .as_str()
+        .or_else(|| {
+            understanding.as_object().and_then(|obj| {
+                obj.get("path")
+                    .or_else(|| obj.get("index_path"))
+                    .or_else(|| obj.get("structure_index"))
+                    .and_then(Value::as_str)
+            })
+        })?;
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return None;
+    }
+    let path = Path::new(raw_path);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        if path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        {
+            return None;
+        }
+        root.join(path)
+    };
+    load_index(&resolved).ok()
+}
+
+/// Opt-in structure-index-backed variant of [`attach`].
+///
+/// Consumes real `index.edges` and `index.files[*].symbols` to report
+/// `index: "structure-index"`, `sources.index`, `index_edges`, `interface_gaps`,
+/// and `hints`, while leaving [`attach`] and the no-index path completely unchanged.
+pub fn attach_with_index(root: &Path, plan: &Value, repo: &Repo, index: &StructureIndex) -> Value {
+    match build_report_with_index(root, plan, repo, index) {
+        Ok(report) => {
+            let mut result = receipt(&report);
+            if let Some(obj) = result.as_object_mut() {
+                if let Some(sources) = report.get("sources") {
+                    obj.insert("sources".into(), sources.clone());
+                }
+                if let Some(index_edges) = report.get("index_edges") {
+                    let mut edge_summary = index_edges.as_object().cloned().unwrap_or_default();
+                    let mut edges = edge_summary
+                        .get("edges")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let truncated = edges.len() > RECEIPT_ENTRIES;
+                    edges.truncate(RECEIPT_ENTRIES);
+                    edge_summary.insert("edges".into(), Value::Array(edges));
+                    obj.insert("index_edges".into(), Value::Object(edge_summary));
+                    if truncated {
+                        let mut left = obj
+                            .get("left_out")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if !left.iter().any(|v| v.as_str() == Some("index_edges")) {
+                            left.push(json!("index_edges"));
+                            obj.insert("left_out".into(), Value::Array(left));
+                        }
+                    }
+                }
+                obj.insert("not_written".into(), json!(NO_STATE_ROOT));
+            }
+            result
+        }
+        Err(message) => {
+            let unavailable = json!({
+                "schema_version": 1,
+                "operation": "scope_check",
+                "status": "unavailable",
+                "reason": format!("ValueError: {message}"),
+            });
+            receipt(&unavailable)
+        }
+    }
+}
+
+struct HintAgg {
+    crossing: &'static str,
+    edge_count: usize,
+    kinds: BTreeSet<String>,
+    sites: Vec<Value>,
+}
+
+fn build_report_with_index(
+    root: &Path,
+    plan: &Value,
+    repo: &Repo,
+    index: &StructureIndex,
+) -> Result<Value, String> {
+    let mut value = build_report(root, plan, repo)?;
+    let scope = plan_scope(plan)?;
+
+    let mut file_symbols: BTreeMap<String, Vec<&SymbolEntry>> = BTreeMap::new();
+    for file in &index.files {
+        let key = normalize_index_path(&file.path);
+        file_symbols.insert(
+            key,
+            file.symbols.iter().collect(),
+        );
+    }
+
+    let kept_facts: BTreeSet<(String, String)> = value
+        .get("kept_uses_removed")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("source")?.as_str()?.to_owned(),
+                        item.get("target")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let undeclared_facts: BTreeSet<(String, String)> = value
+        .get("undeclared_dependencies")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("source")?.as_str()?.to_owned(),
+                        item.get("target")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut resolved_edges = 0usize;
+    let mut kept_to_removed_count = 0usize;
+    let mut undeclared_count = 0usize;
+    let mut cross_edges: Vec<Value> = Vec::new();
+    let mut hint_aggs: BTreeMap<(String, String), HintAgg> = BTreeMap::new();
+    let mut gap_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for edge in &index.edges {
+        let Some(raw_target) = edge.target_file.as_deref() else {
+            continue;
+        };
+        resolved_edges += 1;
+        let src = normalize_index_path(&edge.source_file);
+        let tgt = normalize_index_path(raw_target);
+        let Some(src_caps) = scope.owners.get(&src) else {
+            continue;
+        };
+        let Some(tgt_caps) = scope.owners.get(&tgt) else {
+            continue;
+        };
+        let src_kept: BTreeSet<String> = src_caps
+            .iter()
+            .filter(|c| scope.kept.contains(*c))
+            .cloned()
+            .collect();
+        if src_kept.is_empty() {
+            continue;
+        }
+        let tgt_kept: BTreeSet<String> = tgt_caps
+            .iter()
+            .filter(|c| scope.kept.contains(*c))
+            .cloned()
+            .collect();
+        let tgt_removed: BTreeSet<String> = tgt_caps
+            .iter()
+            .filter(|c| !scope.kept.contains(*c))
+            .cloned()
+            .collect();
+
+        if tgt_kept.is_empty() && !tgt_removed.is_empty() {
+            kept_to_removed_count += 1;
+            cross_edges.push(json!({
+                "source_file": src,
+                "target_file": tgt,
+                "line": edge.line,
+                "kind": edge.kind,
+                "target_raw": edge.target_raw,
+                "source_capabilities": src_kept.iter().cloned().collect::<Vec<_>>(),
+                "target_capabilities": tgt_removed.iter().cloned().collect::<Vec<_>>(),
+                "crossing": "kept_to_removed",
+            }));
+            for sc in &src_kept {
+                for tc in &tgt_removed {
+                    let entry = hint_aggs.entry((sc.clone(), tc.clone())).or_insert_with(|| {
+                        HintAgg {
+                            crossing: "kept_to_removed",
+                            edge_count: 0,
+                            kinds: BTreeSet::new(),
+                            sites: Vec::new(),
+                        }
+                    });
+                    entry.edge_count += 1;
+                    entry.kinds.insert(edge.kind.clone());
+                    if entry.sites.len() < MAX_SITES {
+                        entry.sites.push(json!({
+                            "source_file": src,
+                            "target_file": tgt,
+                            "line": edge.line,
+                            "kind": edge.kind,
+                            "target_raw": edge.target_raw,
+                        }));
+                    }
+                    gap_targets.entry(tc.clone()).or_default().insert(tgt.clone());
+                }
+            }
+        } else if !tgt_kept.is_empty() {
+            let mut undeclared_pairs: Vec<(String, String)> = Vec::new();
+            for sc in &src_kept {
+                for tc in &tgt_kept {
+                    if sc == tc {
+                        continue;
+                    }
+                    let declared = scope
+                        .reach
+                        .get(sc)
+                        .is_some_and(|reach| reach.contains(tc));
+                    if !declared {
+                        undeclared_pairs.push((sc.clone(), tc.clone()));
+                    }
+                }
+            }
+            if !undeclared_pairs.is_empty() {
+                undeclared_count += 1;
+                cross_edges.push(json!({
+                    "source_file": src,
+                    "target_file": tgt,
+                    "line": edge.line,
+                    "kind": edge.kind,
+                    "target_raw": edge.target_raw,
+                    "source_capabilities": src_kept.iter().cloned().collect::<Vec<_>>(),
+                    "target_capabilities": tgt_kept.iter().cloned().collect::<Vec<_>>(),
+                    "crossing": "kept_to_kept_undeclared",
+                }));
+                for pair in undeclared_pairs {
+                    let entry = hint_aggs.entry(pair).or_insert_with(|| HintAgg {
+                        crossing: "kept_to_kept_undeclared",
+                        edge_count: 0,
+                        kinds: BTreeSet::new(),
+                        sites: Vec::new(),
+                    });
+                    entry.edge_count += 1;
+                    entry.kinds.insert(edge.kind.clone());
+                    if entry.sites.len() < MAX_SITES {
+                        entry.sites.push(json!({
+                            "source_file": src,
+                            "target_file": tgt,
+                            "line": edge.line,
+                            "kind": edge.kind,
+                            "target_raw": edge.target_raw,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    cross_edges.sort_by(|a, b| {
+        let key = |v: &Value| {
+            (
+                v.get("source_file").and_then(Value::as_str).unwrap_or("").to_owned(),
+                v.get("target_file").and_then(Value::as_str).unwrap_or("").to_owned(),
+                v.get("line").and_then(Value::as_u64).unwrap_or(0),
+                v.get("kind").and_then(Value::as_str).unwrap_or("").to_owned(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+
+    let hints: Vec<Value> = hint_aggs
+        .into_iter()
+        .map(|((source, target), agg)| {
+            let also_fact = if agg.crossing == "kept_to_removed" {
+                kept_facts.contains(&(source.clone(), target.clone()))
+            } else {
+                undeclared_facts.contains(&(source.clone(), target.clone()))
+            };
+            json!({
+                "source": source,
+                "target": target,
+                "crossing": agg.crossing,
+                "from": "structure-index",
+                "also_fact": also_fact,
+                "edge_count": agg.edge_count,
+                "kinds": agg.kinds.into_iter().collect::<Vec<_>>(),
+                "sites": agg.sites,
+            })
+        })
+        .collect();
+
+    let mut interface_gaps: Vec<Value> = Vec::new();
+    for (cap, files) in gap_targets {
+        let mut symbols: Vec<Value> = Vec::new();
+        for file in &files {
+            if let Some(entries) = file_symbols.get(file) {
+                for sym in entries {
+                    let mut entry = json!({
+                        "file": file,
+                        "name": sym.name,
+                        "kind": serde_json::to_value(sym.kind).unwrap_or_else(|_| json!("unknown")),
+                        "line": sym.line,
+                    });
+                    if let Some(parent) = sym.parent.as_deref() {
+                        entry["parent"] = json!(parent);
+                    }
+                    symbols.push(entry);
+                }
+            }
+        }
+        if !symbols.is_empty() {
+            interface_gaps.push(json!({
+                "capability": cap,
+                "files": files.into_iter().collect::<Vec<_>>(),
+                "symbol_count": symbols.len(),
+                "symbols": symbols,
+            }));
+        }
+    }
+
+    let index_meta = json!({
+        "kind": "structure-index",
+        "schema_version": index.schema_version,
+        "digest_sha256": index.digest_sha256,
+        "file_count": index.file_count,
+        "symbol_count": index.symbol_count,
+        "edge_count": index.edge_count,
+    });
+    let index_edges = json!({
+        "total_edges": index.edges.len(),
+        "resolved_edges": resolved_edges,
+        "cross_capability_edges": cross_edges.len(),
+        "kept_to_removed": kept_to_removed_count,
+        "kept_to_kept_undeclared": undeclared_count,
+        "edges": cross_edges,
+    });
+
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("index".into(), json!("structure-index"));
+        obj.insert(
+            "without_index".into(),
+            json!({"missing": ["runs_at_import"], "reduced": []}),
+        );
+        let mut sources = obj
+            .get("sources")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        sources.insert("index".into(), index_meta);
+        obj.insert("sources".into(), Value::Object(sources));
+        obj.insert("index_edges".into(), index_edges);
+        obj.insert("hints".into(), Value::Array(hints));
+        obj.insert("interface_gaps".into(), Value::Array(interface_gaps));
+        obj.insert("bind_missing".into(), json!({"holds": false, "state": "bound"}));
+    }
+
+    let counts = counts_report(&value);
+    value
+        .as_object_mut()
+        .unwrap()
+        .insert("counts".into(), counts);
+    let remedies = remedies_report(&value);
+    value
+        .as_object_mut()
+        .unwrap()
+        .insert("remedies".into(), remedies);
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_nano_rust::scope_ext::{build_structure_index, save_index};
+
+    fn empty_repo(root: &Path) -> Repo {
+        Repo {
+            rows: Vec::new(),
+            root: root.to_string_lossy().into_owned(),
+            scope: "all".into(),
+            head: None,
+            warnings: Vec::new(),
+            omitted: BTreeSet::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn sample_plan() -> Value {
+        json!({
+            "manifest_sha256": "abc123",
+            "locked": ["cap_kept"],
+            "excluded": ["cap_removed"],
+            "inventory": [
+                "src/kept.rs",
+                "src/helper.rs",
+                "src/removed.rs"
+            ],
+            "selection": {
+                "kept": ["cap_kept", "cap_helper"],
+                "retained_files": ["src/kept.rs", "src/helper.rs"]
+            },
+            "capabilities": [
+                {"id": "cap_kept", "files": ["src/kept.rs"], "depends_on": []},
+                {"id": "cap_helper", "files": ["src/helper.rs"], "depends_on": []},
+                {"id": "cap_removed", "files": ["src/removed.rs"], "depends_on": []}
+            ],
+            "manifest": {}
+        })
+    }
+
+    #[test]
+    fn attach_without_index_preserves_none_contract() {
+        let root = std::env::temp_dir().join("sub_nano_rust_scope_check_no_idx");
+        let plan = sample_plan();
+        let repo = empty_repo(&root);
+
+        let attached = attach(&root, &plan, &repo);
+        assert_eq!(attached["schema_version"], 1);
+        assert_eq!(attached["operation"], "scope_check");
+        assert_eq!(attached["index"], "none");
+        assert_eq!(
+            attached["without_index"],
+            json!({"missing": INDEX_ONLY, "reduced": INDEX_REDUCED})
+        );
+        assert_eq!(attached["counts"]["interface_gaps"]["symbols"], 0);
+        assert_eq!(attached["counts"]["hints"]["pairs"], 0);
+        assert!(attached.get("index_edges").is_none());
+        assert!(attached.get("sources").is_none());
+        assert_eq!(attached["not_written"], NO_STATE_ROOT);
+    }
+
+    #[test]
+    fn attach_with_index_populates_edges_gaps_and_hints() {
+        let root = std::env::temp_dir().join(format!(
+            "sub_nano_rust_scope_check_idx_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).expect("create src dir");
+        fs::write(
+            root.join("src/kept.rs"),
+            "use crate::removed::legacy_fn;\nuse crate::helper::assist;\npub fn run() {}\n",
+        )
+        .expect("write kept.rs");
+        fs::write(root.join("src/helper.rs"), "pub fn assist() {}\n").expect("write helper.rs");
+        fs::write(
+            root.join("src/removed.rs"),
+            "pub fn legacy_fn() {}\npub struct LegacyType {}\n",
+        )
+        .expect("write removed.rs");
+
+        let mut plan = sample_plan();
+        let repo = empty_repo(&root);
+        let index = build_structure_index(&root).expect("build structure index");
+
+        let index_path = root.join("structure_index.json");
+        save_index(&index, &index_path).expect("save structure index");
+        plan["manifest"]["understanding"] = json!({"path": "structure_index.json"});
+        let loaded = try_load_bound_index(&root, &plan).expect("load bound index");
+        assert_eq!(loaded.digest_sha256, index.digest_sha256);
+
+        let attached = attach_with_index(&root, &plan, &repo, &loaded);
+        assert_eq!(attached["index"], "structure-index");
+        assert_eq!(
+            attached["without_index"],
+            json!({"missing": ["runs_at_import"], "reduced": []})
+        );
+        assert_eq!(attached["sources"]["index"]["kind"], "structure-index");
+        assert_eq!(
+            attached["sources"]["index"]["digest_sha256"],
+            index.digest_sha256
+        );
+        assert_eq!(attached["sources"]["index"]["file_count"], 3);
+        assert_eq!(attached["sources"]["index"]["symbol_count"], 4);
+        assert_eq!(attached["sources"]["index"]["edge_count"], 2);
+
+        assert_eq!(attached["index_edges"]["total_edges"], 2);
+        assert_eq!(attached["index_edges"]["resolved_edges"], 2);
+        assert_eq!(attached["index_edges"]["cross_capability_edges"], 2);
+        assert_eq!(attached["index_edges"]["kept_to_removed"], 1);
+        assert_eq!(attached["index_edges"]["kept_to_kept_undeclared"], 1);
+
+        assert_eq!(attached["counts"]["interface_gaps"]["capabilities"], 1);
+        assert_eq!(attached["counts"]["interface_gaps"]["symbols"], 2);
+        assert_eq!(attached["interface_gaps"][0]["capability"], "cap_removed");
+        assert_eq!(attached["interface_gaps"][0]["symbol_count"], 2);
+
+        assert_eq!(attached["counts"]["hints"]["pairs"], 2);
+        assert_eq!(attached["hints"][0]["source"], "cap_kept");
+        assert_eq!(attached["hints"][0]["target"], "cap_helper");
+        assert_eq!(attached["hints"][0]["crossing"], "kept_to_kept_undeclared");
+        assert_eq!(attached["hints"][1]["source"], "cap_kept");
+        assert_eq!(attached["hints"][1]["target"], "cap_removed");
+        assert_eq!(attached["hints"][1]["crossing"], "kept_to_removed");
+
+        let pub_view = public(&attached);
+        assert_eq!(pub_view["index"], "structure-index");
+        assert_eq!(pub_view["classes"]["interface_gaps"]["symbols"], 2);
+        assert_eq!(pub_view["classes"]["hints"]["pairs"], 2);
+
+        // Reject traversal paths in manifest.understanding
+        let mut bad_plan = plan.clone();
+        bad_plan["manifest"]["understanding"] = json!("../structure_index.json");
+        assert!(try_load_bound_index(&root, &bad_plan).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

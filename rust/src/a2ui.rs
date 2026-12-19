@@ -1927,18 +1927,139 @@ pub struct PcStats {
     pub ram_total_gb: Option<f64>,
 }
 
+/// Parses `"cpu_percent|total_kb|free_kb"` emitted by the safe Windows CIM query.
+/// Returns `(cpu_percent, ram_used_gb, ram_total_gb)` falling back cleanly to `None`
+/// for malformed, partial, non-finite, or zero-total-memory inputs.
+pub fn parse_windows_pc_stats(line: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+    let mut parts = trimmed.split('|').map(str::trim);
+    let cpu_str = parts.next();
+    let total_str = parts.next();
+    let free_str = parts.next();
+
+    let cpu_percent = cpu_str
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+
+    let (ram_used_gb, ram_total_gb) = match (
+        total_str.and_then(|s| s.parse::<f64>().ok()),
+        free_str.and_then(|s| s.parse::<f64>().ok()),
+    ) {
+        (Some(total_kb), Some(free_kb))
+            if total_kb.is_finite() && free_kb.is_finite() && total_kb > 0.0 && free_kb >= 0.0 =>
+        {
+            const KB_PER_GB: f64 = 1024.0 * 1024.0;
+            let total_gb = total_kb / KB_PER_GB;
+            let used_gb = (total_kb - free_kb).max(0.0) / KB_PER_GB;
+            (
+                Some((used_gb * 100.0).round() / 100.0),
+                Some((total_gb * 100.0).round() / 100.0),
+            )
+        }
+        _ => (None, None),
+    };
+
+    (cpu_percent, ram_used_gb, ram_total_gb)
+}
+
+#[cfg(windows)]
+fn query_windows_pc_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CACHE_TTL: Duration = Duration::from_secs(10);
+    const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+    const PS_SCRIPT: &str = "$os=Get-CimInstance Win32_OperatingSystem; $cpu=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; Write-Output \"$cpu|$($os.TotalVisibleMemorySize)|$($os.FreePhysicalMemory)\"";
+
+    type CachedStats = (Instant, (Option<f64>, Option<f64>, Option<f64>));
+    static CACHE: OnceLock<Mutex<Option<CachedStats>>> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((captured_at, stats)) = *guard
+        && captured_at.elapsed() < CACHE_TTL
+    {
+        return stats;
+    }
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut stats = (None, None, None);
+    if let Ok(mut child) = cmd.spawn() {
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let mut exited_ok = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exited_ok = status.success();
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        if exited_ok && let Some(stdout) = child.stdout.take() {
+            let mut buf = Vec::with_capacity(128);
+            if stdout.take(1024).read_to_end(&mut buf).is_ok()
+                && let Ok(text) = std::str::from_utf8(&buf)
+            {
+                let last_line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+                stats = parse_windows_pc_stats(last_line);
+            }
+        }
+    }
+
+    *guard = Some((Instant::now(), stats));
+    stats
+}
+
+#[cfg(not(windows))]
+fn query_windows_pc_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
+    (None, None, None)
+}
+
 impl PcStats {
-    /// Detects logical thread count cleanly in pure safe Rust (`std::thread::available_parallelism`).
+    /// Detects logical thread count cleanly in pure safe Rust (`std::thread::available_parallelism`)
+    /// and populates cached CPU / RAM telemetry on Windows without `unsafe`.
     pub fn detect_local(host_label: impl Into<String>) -> Self {
         let logical_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
+        let (cpu_percent, ram_used_gb, ram_total_gb) = query_windows_pc_stats();
         Self {
             host_label: host_label.into(),
             logical_threads,
-            cpu_percent: None,
-            ram_used_gb: None,
-            ram_total_gb: None,
+            cpu_percent,
+            ram_used_gb,
+            ram_total_gb,
         }
     }
 }
@@ -3568,5 +3689,27 @@ mod tests {
             session.apply_message(huge),
             Err(A2uiError::TotalBytesExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn parse_windows_pc_stats_handles_valid_partial_bad_and_zero_ram() {
+        // Valid: 37.54% CPU, 16 GiB total (16777216 KiB), 6 GiB free (6291456 KiB) -> 10.00 / 16.00 GiB
+        assert_eq!(
+            parse_windows_pc_stats("37.54|16777216|6291456\r\n"),
+            (Some(37.5), Some(10.0), Some(16.0))
+        );
+        // Zero total memory -> RAM fields gracefully None, CPU still parsed
+        assert_eq!(
+            parse_windows_pc_stats("12|0|0"),
+            (Some(12.0), None, None)
+        );
+        // Partial line -> only CPU parsed
+        assert_eq!(
+            parse_windows_pc_stats("84.2|16777216"),
+            (Some(84.2), None, None)
+        );
+        // Bad / empty lines -> all None
+        assert_eq!(parse_windows_pc_stats(""), (None, None, None));
+        assert_eq!(parse_windows_pc_stats("not|valid|data"), (None, None, None));
     }
 }

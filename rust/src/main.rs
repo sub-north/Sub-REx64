@@ -122,6 +122,11 @@ fn run() -> Result<()> {
             println!("{}", sub_nano_rust::harness::run_harness_cli(rest)?);
             Ok(())
         }
+        "run-loop" => {
+            println!("{}", sub_nano_rust::engine_loop::run_loop_cli(rest)?);
+            Ok(())
+        }
+        "chat" => sub_nano_rust::engine_loop::run_chat_cli(rest),
         "workflow" => print_embedded("workflow.json", include_str!("../assets/workflow.json")),
         "scope-audit" => scope_audit(rest),
         _ => Err(anyhow!("unsupported command: {command}")),
@@ -185,7 +190,10 @@ fn plan(args: &[String]) -> Result<()> {
         let destination = std::path::absolute(&output)?;
         shown["plan_path"] = json!(destination.to_string_lossy());
     }
-    let checked = scope_check::attach(&root, &plan, &repo);
+    let checked = match scope_check::try_load_bound_index(&root, &plan) {
+        Some(index) => scope_check::attach_with_index(&root, &plan, &repo, &index),
+        None => scope_check::attach(&root, &plan, &repo),
+    };
     if let Some(html) = value_arg(args, "--html") {
         let mut for_html = shown.clone();
         for_html["scope_check"] = scope_check::public(&checked);
