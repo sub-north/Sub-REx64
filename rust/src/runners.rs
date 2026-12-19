@@ -937,6 +937,8 @@ pub struct ScenarioCase {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_allowlist: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected: Option<ScenarioExpectation>,
 }
@@ -1024,6 +1026,7 @@ fn parse_scenario_case(value: &Value, index: usize) -> Result<ScenarioCase> {
                     | "timeout"
                     | "cwd"
                     | "env"
+                    | "env_allowlist"
                     | "expected"
             ),
             "unknown scenario case field: {key}"
@@ -1076,6 +1079,31 @@ fn parse_scenario_case(value: &Value, index: usize) -> Result<ScenarioCase> {
         }
         Some(_) => bail!("scenario case {name}: env must be an object of string values"),
     };
+    let env_allowlist = match object.get("env_allowlist") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let items = value.as_array().with_context(|| {
+                format!("scenario case {name}: env_allowlist must be an array of strings")
+            })?;
+            let mut allowlist = Vec::with_capacity(items.len());
+            let mut seen = BTreeSet::new();
+            for item in items {
+                let var = item.as_str().with_context(|| {
+                    format!("scenario case {name}: env_allowlist entries must be strings")
+                })?;
+                ensure!(
+                    !var.is_empty() && !var.contains('\0') && !var.contains('='),
+                    "scenario case {name}: invalid env_allowlist entry: {var}"
+                );
+                ensure!(
+                    seen.insert(var.to_owned()),
+                    "scenario case {name}: duplicate env_allowlist entry: {var}"
+                );
+                allowlist.push(var.to_owned());
+            }
+            Some(allowlist)
+        }
+    };
     let expected = match object.get("expected") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -1090,6 +1118,7 @@ fn parse_scenario_case(value: &Value, index: usize) -> Result<ScenarioCase> {
         timeout,
         cwd,
         env,
+        env_allowlist,
         expected,
     })
 }
@@ -1214,6 +1243,9 @@ pub fn run_scenario_case(
         .map(|text| text.as_bytes().to_vec());
     options.timeout = Duration::from_secs_f64(timeout);
     options.compare = Compare::Output;
+    if let Some(allowlist) = &case.env_allowlist {
+        options.env_allowlist = Some(allowlist.clone());
+    }
     for (name, value) in &case.env {
         options.env.insert(name.clone(), value.clone());
     }
@@ -1758,5 +1790,67 @@ mod tests {
         }
         assert!(parse_scenarios_str("not json").is_err());
         assert!(parse_scenarios(&json!({"schema_version": 1, "cases": []})).is_ok());
+    }
+
+    #[test]
+    fn scenario_case_honors_env_allowlist_and_validates_entries() {
+        assert!(
+            parse_scenarios(&json!([{"name": "bad", "argv": ["a"], "env_allowlist": [""]}]))
+                .is_err()
+        );
+        assert!(
+            parse_scenarios(
+                &json!([{"name": "dup", "argv": ["a"], "env_allowlist": ["FOO", "FOO"]}])
+            )
+            .is_err()
+        );
+        assert!(
+            parse_scenarios(&json!([{"name": "eq", "argv": ["a"], "env_allowlist": ["A=B"]}]))
+                .is_err()
+        );
+
+        let base = std::env::temp_dir();
+        let probe_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        if std::env::var_os(probe_var).is_none() {
+            return;
+        }
+        let argv = if cfg!(windows) {
+            vec![
+                "cmd".to_owned(),
+                "/C".to_owned(),
+                format!(
+                    "if defined {probe_var} (echo LEAK) else (echo CLEAN:%SCENARIO_OVERRIDE%)"
+                ),
+            ]
+        } else {
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "if [ -n \"${{{probe_var}:-}}\" ]; then echo LEAK; else echo \"CLEAN:$SCENARIO_OVERRIDE\"; fi"
+                ),
+            ]
+        };
+        let allowlist = if cfg!(windows) {
+            json!(["PATH", "SystemRoot", "COMSPEC", "WINDIR"])
+        } else {
+            json!(["PATH"])
+        };
+        let document = parse_scenarios(&json!([{
+            "name": "allowlist-check",
+            "argv": argv,
+            "env_allowlist": allowlist,
+            "env": {"SCENARIO_OVERRIDE": "ok"}
+        }]))
+        .expect("parse allowlist scenario");
+        assert!(document.cases[0].env_allowlist.is_some());
+        let observed = run_scenario_case(&document.cases[0], None, None, &base)
+            .expect("run allowlist scenario case");
+        assert_eq!(observed.status, "passed");
+        assert!(
+            observed.stdout.contains("CLEAN:ok"),
+            "unexpected stdout: {:?}",
+            observed.stdout
+        );
     }
 }

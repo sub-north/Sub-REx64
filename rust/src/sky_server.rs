@@ -5,21 +5,27 @@
 //! and allowlisted static assets from `rust/assets`. Uses workspace crates only (zero Python/JS runtime, zero unsafe).
 
 use crate::a2ui::{
-    A2uiSession, BudgetStatus, HarnessSnapshot, LaneUsage, PcStats, RoleStatus, StageStatus,
-    autofa_failure_card_surface, config_form_surface, pe_gate_surface, zword_inspection_surface,
+    A2uiSession, ActionContextValue, BudgetStatus, ClientMessage, HarnessSnapshot, LaneUsage,
+    PcStats, PendingApproval, RoleStatus, StageStatus, autofa_failure_card_surface,
+    config_form_surface, parse_client_message, pe_gate_surface, zword_inspection_surface,
 };
 use crate::pe_gate;
 use crate::subberry::LaneConfig;
 use anyhow::{Context, Result, anyhow};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hard body limit for mutating `POST` requests (1 MiB).
+const MAX_POST_BODY_BYTES: usize = 1024 * 1024;
+const ALLOWED_PROFILES: &[&str] = &["fast", "balanced", "thorough"];
 
 const ALLOWED_ASSETS: &[(&str, &str)] = &[
     ("theme-assets.css", "text/css; charset=utf-8"),
@@ -62,6 +68,7 @@ pub struct SkyServerConfig {
     pub project: String,
     pub plan_path: Option<PathBuf>,
     pub state_path: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
     pub graph_path: Option<PathBuf>,
     pub gate_path: Option<PathBuf>,
     pub zword_path: Option<PathBuf>,
@@ -78,6 +85,7 @@ impl Default for SkyServerConfig {
             project: "Sub-REx64".to_string(),
             plan_path: None,
             state_path: None,
+            config_path: None,
             graph_path: None,
             gate_path: None,
             zword_path: None,
@@ -118,6 +126,941 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant's civil_from_days (pure safe integer arithmetic, zero deps).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn resolve_config_path(cfg: &SkyServerConfig) -> Option<PathBuf> {
+    if let Some(p) = &cfg.config_path {
+        return Some(p.clone());
+    }
+    cfg.state_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.join("config.json")))
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory: {}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "state.json".to_string());
+    let tmp_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.tmp"));
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file: {}", tmp_path.display()))?;
+        f.write_all(&bytes)
+            .with_context(|| format!("failed to write temp file: {}", tmp_path.display()))?;
+        let _ = f.sync_all();
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "failed to rename {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn default_config_value() -> Value {
+    let lanes = LaneConfig::default();
+    json!({
+        "max_llm": lanes.llm_api,
+        "max_scan": lanes.static_scan,
+        "max_build": lanes.heavy_build,
+        "max_review": lanes.reviewer,
+        "budget_usd": 0.0,
+        "profile": "balanced",
+        "require_approval": true,
+        "pending_approvals": [],
+        "control": {
+            "paused": false,
+            "cancelled": false
+        }
+    })
+}
+
+fn load_config_value(cfg: &SkyServerConfig) -> (Value, bool) {
+    let mut val = default_config_value();
+    let Some(path) = resolve_config_path(cfg) else {
+        return (val, false);
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (val, false);
+    };
+    let Ok(disk) = serde_json::from_str::<Value>(&raw) else {
+        return (val, false);
+    };
+    if let (Some(base), Some(over)) = (val.as_object_mut(), disk.as_object()) {
+        for (k, v) in over {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    (val, true)
+}
+
+fn build_structure_payload(plan_path: Option<&Path>) -> Value {
+    match build_plan_payload(plan_path) {
+        Ok(plan) if plan.get("available").and_then(Value::as_bool) == Some(true) => {
+            let relations = plan
+                .get("relations")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let capabilities = plan
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let locked = plan
+                .get("locked")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let excluded = plan
+                .get("excluded")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            json!({
+                "schema_version": 1,
+                "available": true,
+                "manifest_sha256": plan.get("manifest_sha256").cloned().unwrap_or(Value::Null),
+                "capabilities": capabilities,
+                "relations": relations,
+                "locked": locked,
+                "excluded": excluded,
+                "understanding": {
+                    "available": !relations.is_empty(),
+                    "relations": relations,
+                }
+            })
+        }
+        _ => json!({
+            "schema_version": 1,
+            "available": false,
+            "reason": "no_block",
+            "capabilities": [],
+            "relations": []
+        }),
+    }
+}
+
+struct ZwordSummary {
+    binary_name: String,
+    summary: String,
+    exports: Vec<String>,
+    decompile_snippet: String,
+    xrefs: Vec<String>,
+}
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+fn parse_zword_value(z: &Value) -> ZwordSummary {
+    // 1. Raw pe_engine::DecompileResult
+    if let Ok(dec) = serde_json::from_value::<crate::pe_engine::DecompileResult>(z.clone()) {
+        let fn_name = dec
+            .function_name
+            .clone()
+            .unwrap_or_else(|| dec.query.clone());
+        let addr = dec.address.as_deref().unwrap_or("unknown");
+        let status = dec
+            .decompile_status
+            .as_deref()
+            .or(dec.status.as_deref())
+            .unwrap_or("unknown");
+        let lines_count = dec.line_count.unwrap_or(dec.lines.len() as u64);
+        let decompile_snippet = if !dec.pseudocode.is_empty() {
+            dec.pseudocode
+        } else {
+            dec.lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut seen = BTreeSet::new();
+        let mut xrefs = Vec::new();
+        for line in &dec.lines {
+            if let Some(ctrl) = line.control_address.as_deref()
+                && seen.insert(ctrl.to_string())
+            {
+                xrefs.push(format!("ctrl:{ctrl}"));
+            }
+            if let Some(src) = &line.source
+                && let Some(a) = src.address.as_deref()
+                && seen.insert(a.to_string())
+            {
+                xrefs.push(a.to_string());
+            }
+            if xrefs.len() >= 64 {
+                break;
+            }
+        }
+        return ZwordSummary {
+            binary_name: file_basename(&dec.target_path).to_string(),
+            summary: format!("{fn_name} @ {addr} · {lines_count} lines · status={status}"),
+            exports: if fn_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![fn_name]
+            },
+            decompile_snippet,
+            xrefs,
+        };
+    }
+
+    // 2. Raw pe_engine::InspectResult
+    if let Ok(ins) = serde_json::from_value::<crate::pe_engine::InspectResult>(z.clone()) {
+        let fmt = ins.format.as_deref().unwrap_or("PE");
+        let arch = ins.architecture.as_deref().unwrap_or("unknown");
+        let exports: Vec<String> = ins
+            .exports
+            .iter()
+            .take(64)
+            .map(|e| {
+                let label = e
+                    .name
+                    .clone()
+                    .or_else(|| e.ordinal.map(|o| format!("ord#{o}")))
+                    .unwrap_or_else(|| "export".to_string());
+                match e.target_rva {
+                    Some(rva) => format!("{label} @ 0x{rva:x}"),
+                    None => label,
+                }
+            })
+            .collect();
+        let xrefs: Vec<String> = ins
+            .imports
+            .iter()
+            .take(64)
+            .map(|im| {
+                let lib = im.library.as_deref().unwrap_or("?");
+                let sym = im
+                    .name
+                    .clone()
+                    .or_else(|| im.ordinal.map(|o| format!("ord#{o}")))
+                    .unwrap_or_else(|| "?".to_string());
+                format!("{lib}!{sym}")
+            })
+            .collect();
+        let mut details = Vec::new();
+        if let Some(entry) = ins.entry.as_deref() {
+            details.push(format!("entry={entry}"));
+        }
+        if let Some(base) = ins.image_base.as_deref() {
+            details.push(format!("image_base={base}"));
+        }
+        if let Some(sub) = ins.subsystem.as_deref() {
+            details.push(format!("subsystem={sub}"));
+        }
+        for w in ins.warnings.iter().take(6) {
+            details.push(format!("warning: {w}"));
+        }
+        return ZwordSummary {
+            binary_name: file_basename(&ins.target_path).to_string(),
+            summary: format!(
+                "{fmt} {arch} · {} sections · {} exports · {} imports",
+                ins.sections.len(),
+                ins.exports.len(),
+                ins.imports.len()
+            ),
+            exports,
+            decompile_snippet: details.join("\n"),
+            xrefs,
+        };
+    }
+
+    // 3. Summary JSON format
+    let binary_name = z
+        .get("binary_name")
+        .or_else(|| z.get("target_path"))
+        .and_then(Value::as_str)
+        .map(file_basename)
+        .unwrap_or("binary")
+        .to_string();
+    let exports: Vec<String> = z
+        .get("exports")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .or_else(|| item.get("name").and_then(Value::as_str).map(str::to_string))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let xrefs: Vec<String> = z
+        .get("xrefs")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let decompile_snippet = z
+        .get("decompile_snippet")
+        .or_else(|| z.get("pseudocode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let summary = z
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    ZwordSummary {
+        binary_name,
+        summary,
+        exports,
+        decompile_snippet,
+        xrefs,
+    }
+}
+
+fn load_zword_summary(path: &Path) -> Result<ZwordSummary> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read zword JSON: {}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid zword JSON: {}", path.display()))?;
+    Ok(parse_zword_value(&val))
+}
+
+fn is_allowed_origin(origin: Option<&str>) -> bool {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    for base in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if trimmed == base {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix(base)
+            && let Some(port_str) = rest.strip_prefix(':')
+            && !port_str.is_empty()
+            && port_str.len() <= 5
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_ctx_usize(
+    ctx: &std::collections::BTreeMap<String, ActionContextValue>,
+    key: &str,
+) -> std::result::Result<usize, String> {
+    let val = ctx
+        .get(key)
+        .ok_or_else(|| format!("missing required field '{key}'"))?;
+    let parsed = match val {
+        ActionContextValue::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| format!("'{key}' must be an integer in 1..=64"))?,
+        ActionContextValue::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("'{key}' must be an integer in 1..=64"))?,
+        _ => return Err(format!("'{key}' must be an integer in 1..=64")),
+    };
+    if !(1..=64).contains(&parsed) {
+        return Err(format!("'{key}' must be between 1 and 64 (got {parsed})"));
+    }
+    Ok(parsed as usize)
+}
+
+fn extract_ctx_budget(
+    ctx: &std::collections::BTreeMap<String, ActionContextValue>,
+    key: &str,
+) -> std::result::Result<f64, String> {
+    let val = ctx
+        .get(key)
+        .ok_or_else(|| format!("missing required field '{key}'"))?;
+    let parsed = match val {
+        ActionContextValue::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| format!("'{key}' must be a non-negative number"))?,
+        ActionContextValue::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("'{key}' must be a non-negative number"))?,
+        _ => return Err(format!("'{key}' must be a non-negative number")),
+    };
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(format!("'{key}' must be a finite number >= 0"));
+    }
+    Ok((parsed * 100.0).round() / 100.0)
+}
+
+fn extract_ctx_profile(
+    ctx: &std::collections::BTreeMap<String, ActionContextValue>,
+) -> std::result::Result<String, String> {
+    match ctx.get("profile") {
+        None => Ok("balanced".to_string()),
+        Some(ActionContextValue::String(s)) => {
+            let p = s.trim().to_ascii_lowercase();
+            if ALLOWED_PROFILES.contains(&p.as_str()) {
+                Ok(p)
+            } else {
+                Err(format!(
+                    "invalid profile '{s}'; expected one of fast, balanced, thorough"
+                ))
+            }
+        }
+        Some(ActionContextValue::Array(items)) => {
+            let first = items
+                .first()
+                .ok_or_else(|| "profile selection must be non-empty".to_string())?;
+            let p = first.trim().to_ascii_lowercase();
+            if ALLOWED_PROFILES.contains(&p.as_str()) {
+                Ok(p)
+            } else {
+                Err(format!(
+                    "invalid profile '{first}'; expected one of fast, balanced, thorough"
+                ))
+            }
+        }
+        Some(_) => Err("profile must be a string or single-item array".to_string()),
+    }
+}
+
+fn update_pending_approval(doc: &mut Value, target_id: &str, new_status: &str, ts: &str) -> bool {
+    let Some(arr) = doc
+        .get_mut("pending_approvals")
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    for entry in arr.iter_mut() {
+        if entry.get("id").and_then(Value::as_str) == Some(target_id)
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("status".to_string(), json!(new_status));
+            obj.insert("decided_at".to_string(), json!(ts));
+            obj.insert("decision_by".to_string(), json!("owner"));
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_pending_approvals(val: &Value) -> Vec<PendingApproval> {
+    val.get("pending_approvals")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| {
+                    let st = item.get("status").and_then(Value::as_str).unwrap_or("pending");
+                    st == "pending"
+                })
+                .filter_map(|item| {
+                    Some(PendingApproval {
+                        id: item.get("id")?.as_str()?.to_string(),
+                        title: item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Approval")
+                            .to_string(),
+                        reason: item
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        surface_id: item
+                            .get("surface_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn handle_a2ui_action(cfg: &SkyServerConfig, body: &[u8]) -> (&'static str, String) {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "request body must be valid UTF-8"}).to_string(),
+        );
+    };
+    let msg = match parse_client_message(body_str) {
+        Ok(m) => m,
+        Err(err) => {
+            return (
+                "400 Bad Request",
+                json!({"ok": false, "error": err.to_string()}).to_string(),
+            );
+        }
+    };
+    let ClientMessage::Action(act) = msg else {
+        return (
+            "200 OK",
+            json!({"ok": true, "acknowledged": "error"}).to_string(),
+        );
+    };
+
+    match act.name.as_str() {
+        "apply_config" => {
+            let max_llm = match extract_ctx_usize(&act.context, "max_llm") {
+                Ok(v) => v,
+                Err(e) => {
+                    return ("400 Bad Request", json!({"ok": false, "error": e}).to_string());
+                }
+            };
+            let max_scan = match extract_ctx_usize(&act.context, "max_scan") {
+                Ok(v) => v,
+                Err(e) => {
+                    return ("400 Bad Request", json!({"ok": false, "error": e}).to_string());
+                }
+            };
+            let max_build = match extract_ctx_usize(&act.context, "max_build") {
+                Ok(v) => v,
+                Err(e) => {
+                    return ("400 Bad Request", json!({"ok": false, "error": e}).to_string());
+                }
+            };
+            let max_review = match extract_ctx_usize(&act.context, "max_review") {
+                Ok(v) => v,
+                Err(e) => {
+                    return ("400 Bad Request", json!({"ok": false, "error": e}).to_string());
+                }
+            };
+            let budget_usd = match extract_ctx_budget(&act.context, "budget_usd") {
+                Ok(v) => v,
+                Err(e) => {
+                    return ("400 Bad Request", json!({"ok": false, "error": e}).to_string());
+                }
+            };
+            let profile = match extract_ctx_profile(&act.context) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ("400 Bad Request", json!({"ok": false, "error": e}).to_string());
+                }
+            };
+            let Some(cfg_path) = resolve_config_path(cfg) else {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "no --config or --state path configured"})
+                        .to_string(),
+                );
+            };
+            let (mut current, _) = load_config_value(cfg);
+            let require_approval = match act.context.get("require_approval") {
+                Some(ActionContextValue::Bool(b)) => *b,
+                _ => current
+                    .get("require_approval")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            let ts = utc_now_rfc3339();
+            if let Some(obj) = current.as_object_mut() {
+                obj.insert("max_llm".to_string(), json!(max_llm));
+                obj.insert("max_scan".to_string(), json!(max_scan));
+                obj.insert("max_build".to_string(), json!(max_build));
+                obj.insert("max_review".to_string(), json!(max_review));
+                obj.insert("budget_usd".to_string(), json!(budget_usd));
+                obj.insert("profile".to_string(), json!(profile));
+                obj.insert("require_approval".to_string(), json!(require_approval));
+                obj.insert("updated_at".to_string(), json!(ts));
+            }
+            if let Err(err) = write_json_atomic(&cfg_path, &current) {
+                return (
+                    "500 Internal Server Error",
+                    json!({"ok": false, "error": err.to_string()}).to_string(),
+                );
+            }
+            (
+                "200 OK",
+                json!({"ok": true, "config": current}).to_string(),
+            )
+        }
+        "approve" | "deny" => {
+            let approval_id = act
+                .context
+                .get("id")
+                .or_else(|| act.context.get("approval_id"))
+                .and_then(|v| match v {
+                    ActionContextValue::String(s) if !s.trim().is_empty() => Some(s.trim()),
+                    _ => None,
+                });
+            let Some(approval_id) = approval_id else {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "missing approval id"}).to_string(),
+                );
+            };
+            let new_status = if act.name == "approve" {
+                "approved"
+            } else {
+                "denied"
+            };
+            let ts = utc_now_rfc3339();
+
+            // 1. Check config.json
+            if let Some(cfg_path) = resolve_config_path(cfg)
+                && let Ok(raw) = fs::read_to_string(&cfg_path)
+                && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+                && update_pending_approval(&mut doc, approval_id, new_status, &ts)
+            {
+                if let Err(err) = write_json_atomic(&cfg_path, &doc) {
+                    return (
+                        "500 Internal Server Error",
+                        json!({"ok": false, "error": err.to_string()}).to_string(),
+                    );
+                }
+                return (
+                    "200 OK",
+                    json!({"ok": true, "action": act.name, "id": approval_id, "status": new_status, "file": "config"}).to_string(),
+                );
+            }
+
+            // 2. Check state.json
+            if let Some(state_path) = &cfg.state_path
+                && let Ok(raw) = fs::read_to_string(state_path)
+                && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+                && update_pending_approval(&mut doc, approval_id, new_status, &ts)
+            {
+                if let Err(err) = write_json_atomic(state_path, &doc) {
+                    return (
+                        "500 Internal Server Error",
+                        json!({"ok": false, "error": err.to_string()}).to_string(),
+                    );
+                }
+                return (
+                    "200 OK",
+                    json!({"ok": true, "action": act.name, "id": approval_id, "status": new_status, "file": "state"}).to_string(),
+                );
+            }
+
+            (
+                "400 Bad Request",
+                json!({"ok": false, "error": format!("no matching pending approval '{approval_id}'")})
+                    .to_string(),
+            )
+        }
+        other => (
+            "400 Bad Request",
+            json!({"ok": false, "error": format!("unsupported action '{other}'")}).to_string(),
+        ),
+    }
+}
+
+fn handle_job_action(
+    cfg: &SkyServerConfig,
+    job_id: &str,
+    action: &str,
+    body: &[u8],
+) -> (&'static str, String) {
+    if !matches!(action, "pause" | "resume" | "cancel" | "answer") {
+        return (
+            "404 Not Found",
+            json!({"ok": false, "error": format!("unknown job action '{action}'")}).to_string(),
+        );
+    }
+    let Some(state_path) = &cfg.state_path else {
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "no --state path configured"}).to_string(),
+        );
+    };
+    let req_body: Value = if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+        Value::Object(Map::new())
+    } else {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": format!("invalid JSON body: {err}")}).to_string(),
+                );
+            }
+        }
+    };
+
+    let Ok(raw_state) = fs::read_to_string(state_path) else {
+        return (
+            "404 Not Found",
+            json!({"ok": false, "error": "live state file not found"}).to_string(),
+        );
+    };
+    let Ok(mut state_doc) = serde_json::from_str::<Value>(&raw_state) else {
+        return (
+            "409 Conflict",
+            json!({"ok": false, "error": "live state file is invalid JSON"}).to_string(),
+        );
+    };
+
+    let live_job_id = state_doc
+        .get("job")
+        .and_then(|j| j.get("job_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match live_job_id.as_deref() {
+        Some(id) if id == job_id => {}
+        _ => {
+            return (
+                "404 Not Found",
+                json!({"ok": false, "error": format!("job '{job_id}' not found in live state")})
+                    .to_string(),
+            );
+        }
+    }
+
+    let ts = utc_now_rfc3339();
+    let note = req_body
+        .get("reason")
+        .or_else(|| req_body.get("note"))
+        .or_else(|| req_body.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let (new_status, event_msg, control_update) = match action {
+        "pause" => (
+            "paused",
+            note.clone()
+                .unwrap_or_else(|| "Owner paused job via control surface".to_string()),
+            Some((Some(true), None)),
+        ),
+        "resume" => (
+            "running",
+            note.clone()
+                .unwrap_or_else(|| "Owner resumed job via control surface".to_string()),
+            Some((Some(false), None)),
+        ),
+        "cancel" => (
+            "cancelled",
+            note.clone()
+                .unwrap_or_else(|| "Owner cancelled job via control surface".to_string()),
+            Some((Some(false), Some(true))),
+        ),
+        "answer" => {
+            let answer_text = req_body
+                .get("answer")
+                .or_else(|| req_body.get("text"))
+                .or_else(|| req_body.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(answer_text) = answer_text else {
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "missing answer text"}).to_string(),
+                );
+            };
+            let req_id = req_body
+                .get("request_id")
+                .or_else(|| req_body.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("question");
+            let current_status = state_doc
+                .get("job")
+                .and_then(|j| j.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("paused")
+                .to_string();
+            if let Some(job_obj) = state_doc.get_mut("job").and_then(Value::as_object_mut) {
+                let answers = job_obj
+                    .entry("answers")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = answers.as_array_mut() {
+                    arr.push(json!({
+                        "request_id": req_id,
+                        "answer": answer_text,
+                        "time": ts,
+                    }));
+                }
+                if let Some(awaiting) = job_obj
+                    .get_mut("pause")
+                    .and_then(|p| p.get_mut("awaiting"))
+                    .and_then(Value::as_array_mut)
+                {
+                    awaiting.retain(|v| v.as_str() != Some(req_id));
+                }
+            }
+            let event_obj = json!({
+                "time": ts,
+                "phase": state_doc
+                    .get("job")
+                    .and_then(|j| j.get("phase"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("owner_control"),
+                "message": format!("Owner answered {req_id}: {answer_text}"),
+            });
+            if let Some(job_obj) = state_doc.get_mut("job").and_then(Value::as_object_mut) {
+                let events = job_obj
+                    .entry("events")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = events.as_array_mut() {
+                    arr.push(event_obj.clone());
+                }
+            }
+            if let Some(root) = state_doc.as_object_mut() {
+                root.insert("updated_at".to_string(), json!(ts));
+            }
+            if let Err(err) = write_json_atomic(state_path, &state_doc) {
+                return (
+                    "500 Internal Server Error",
+                    json!({"ok": false, "error": err.to_string()}).to_string(),
+                );
+            }
+            return (
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "job_id": job_id,
+                    "action": action,
+                    "status": current_status,
+                    "event": event_obj
+                })
+                .to_string(),
+            );
+        }
+        _ => unreachable!(),
+    };
+
+    let phase = state_doc
+        .get("job")
+        .and_then(|j| j.get("phase"))
+        .and_then(Value::as_str)
+        .unwrap_or("owner_control")
+        .to_string();
+    let event_obj = json!({
+        "time": ts,
+        "phase": phase,
+        "message": event_msg,
+    });
+
+    if let Some(job_obj) = state_doc.get_mut("job").and_then(Value::as_object_mut) {
+        job_obj.insert("status".to_string(), json!(new_status));
+        match action {
+            "pause" => {
+                job_obj.insert(
+                    "pause".to_string(),
+                    json!({
+                        "reason": "owner_hold",
+                        "note": event_msg,
+                    }),
+                );
+            }
+            "resume" | "cancel" => {
+                job_obj.insert("pause".to_string(), Value::Null);
+            }
+            _ => {}
+        }
+        let events = job_obj
+            .entry("events")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = events.as_array_mut() {
+            arr.push(event_obj.clone());
+        }
+    }
+
+    if let Some(model_obj) = state_doc.get_mut("model").and_then(Value::as_object_mut) {
+        model_obj.insert("paused".to_string(), json!(action == "pause"));
+        if action == "cancel" {
+            model_obj.insert("terminal".to_string(), json!(true));
+        }
+        let current_idx = model_obj
+            .get("current")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        if let Some(idx) = current_idx
+            && let Some(states) = model_obj.get_mut("states").and_then(Value::as_array_mut)
+            && idx < states.len()
+        {
+            states[idx] = json!(new_status);
+        }
+    }
+
+    if let Some(root) = state_doc.as_object_mut() {
+        root.insert("updated_at".to_string(), json!(ts));
+    }
+
+    if let Err(err) = write_json_atomic(state_path, &state_doc) {
+        return (
+            "500 Internal Server Error",
+            json!({"ok": false, "error": err.to_string()}).to_string(),
+        );
+    }
+
+    if let Some((paused_flag, cancelled_flag)) = control_update
+        && let Some(cfg_path) = resolve_config_path(cfg)
+    {
+        let (mut cfg_doc, _) = load_config_value(cfg);
+        if let Some(root) = cfg_doc.as_object_mut() {
+            let ctrl = root
+                .entry("control")
+                .or_insert_with(|| json!({"paused": false, "cancelled": false}));
+            if let Some(cobj) = ctrl.as_object_mut() {
+                if let Some(p) = paused_flag {
+                    cobj.insert("paused".to_string(), json!(p));
+                    cobj.insert("pause".to_string(), json!(p));
+                }
+                if let Some(c) = cancelled_flag {
+                    cobj.insert("cancelled".to_string(), json!(c));
+                    cobj.insert("cancel".to_string(), json!(c));
+                }
+                cobj.insert("updated_at".to_string(), json!(ts));
+                cobj.insert("job_id".to_string(), json!(job_id));
+            }
+        }
+        let _ = write_json_atomic(&cfg_path, &cfg_doc);
+    }
+
+    (
+        "200 OK",
+        json!({
+            "ok": true,
+            "job_id": job_id,
+            "action": action,
+            "status": new_status,
+            "event": event_obj
+        })
+        .to_string(),
+    )
 }
 
 fn build_plan_payload(plan_path: Option<&Path>) -> Result<Value> {
@@ -405,9 +1348,51 @@ fn build_catalog_payload() -> Value {
 }
 
 fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
-    let lanes = LaneConfig::default();
+    let default_lanes = LaneConfig::default();
+    let (cfg_val, cfg_persisted) = load_config_value(cfg);
+    let max_llm = cfg_val
+        .get("max_llm")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 64) as usize)
+        .unwrap_or(default_lanes.llm_api);
+    let max_scan = cfg_val
+        .get("max_scan")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 64) as usize)
+        .unwrap_or(default_lanes.static_scan);
+    let max_build = cfg_val
+        .get("max_build")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 64) as usize)
+        .unwrap_or(default_lanes.heavy_build);
+    let max_review = cfg_val
+        .get("max_review")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 64) as usize)
+        .unwrap_or(default_lanes.reviewer);
+    let budget_limit = cfg_val
+        .get("budget_usd")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let profile = cfg_val
+        .get("profile")
+        .and_then(Value::as_str)
+        .filter(|p| ALLOWED_PROFILES.contains(p))
+        .unwrap_or("balanced");
+    let require_approval = cfg_val
+        .get("require_approval")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     let pc = PcStats::detect_local(&cfg.host);
     let live = read_live_state(cfg.state_path.as_deref());
+    let live_job_id = live
+        .as_ref()
+        .and_then(|v| v.get("job"))
+        .and_then(|j| j.get("job_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let worker_status = live
         .as_ref()
         .and_then(|v| v.get("job"))
@@ -451,6 +1436,14 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
     let has_graph = cfg.graph_path.as_ref().is_some_and(|p| p.is_file());
     let has_zword = cfg.zword_path.as_ref().is_some_and(|p| p.is_file());
     let has_gate = cfg.gate_path.as_ref().is_some_and(|p| p.is_file());
+    let mut pending_approvals = parse_pending_approvals(&cfg_val);
+    if let Some(live_doc) = &live {
+        for pa in parse_pending_approvals(live_doc) {
+            if !pending_approvals.iter().any(|p| p.id == pa.id) {
+                pending_approvals.push(pa);
+            }
+        }
+    }
     let snapshot = HarnessSnapshot {
         title: cfg.title.clone(),
         run_id: if worker_status == "idle" {
@@ -546,77 +1539,88 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
         ],
         budget: BudgetStatus {
             spend_usd: 0.0,
-            limit_usd: 0.0,
+            limit_usd: budget_limit,
             tokens_used: 0,
             token_limit: 0,
             lanes: vec![
                 LaneUsage {
                     name: "waiting".into(),
                     active: 0,
-                    limit: lanes.waiting_limit,
+                    limit: default_lanes.waiting_limit,
                 },
                 LaneUsage {
                     name: "llm_api".into(),
                     active: 0,
-                    limit: lanes.llm_api,
+                    limit: max_llm,
                 },
                 LaneUsage {
                     name: "static_scan".into(),
                     active: 0,
-                    limit: lanes.static_scan,
+                    limit: max_scan,
                 },
                 LaneUsage {
                     name: "heavy_build".into(),
                     active: 0,
-                    limit: lanes.heavy_build,
+                    limit: max_build,
                 },
                 LaneUsage {
                     name: "reviewer".into(),
                     active: 0,
-                    limit: lanes.reviewer,
+                    limit: max_review,
                 },
             ],
         },
         pc,
-        pending_approvals: Vec::new(),
+        pending_approvals,
         recent_errors,
     };
 
     let mut session = A2uiSession::new();
     for line in config_form_surface(
         "rex64-config",
-        lanes.llm_api,
-        lanes.static_scan,
-        lanes.heavy_build,
-        lanes.reviewer,
+        max_llm,
+        max_scan,
+        max_build,
+        max_review,
         snapshot.budget.limit_usd,
     ) {
         let _ = session.apply(&line);
     }
+    let _ = session.apply(
+        &json!({
+            "version": "v0.9.1",
+            "updateDataModel": {
+                "surfaceId": "rex64-config",
+                "path": "/config/profile",
+                "value": [profile]
+            }
+        })
+        .to_string(),
+    );
+    let _ = session.apply(
+        &json!({
+            "version": "v0.9.1",
+            "updateDataModel": {
+                "surfaceId": "rex64-config",
+                "path": "/config/require_approval",
+                "value": require_approval
+            }
+        })
+        .to_string(),
+    );
 
     if let Some(zpath) = &cfg.zword_path
         && zpath.is_file()
     {
-        let raw = fs::read_to_string(zpath)?;
-        let z: Value = serde_json::from_str(&raw)?;
-        let exports: Vec<String> = z
-            .get("exports")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
-        let xrefs: Vec<String> = z
-            .get("xrefs")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
-        let export_refs: Vec<&str> = exports.iter().map(String::as_str).collect();
-        let xref_refs: Vec<&str> = xrefs.iter().map(String::as_str).collect();
+        let z = load_zword_summary(zpath)?;
+        let export_refs: Vec<&str> = z.exports.iter().map(String::as_str).collect();
+        let xref_refs: Vec<&str> = z.xrefs.iter().map(String::as_str).collect();
         for line in zword_inspection_surface(
             "zword-target",
-            z.get("binary_name").and_then(Value::as_str).unwrap_or("binary"),
-            z.get("summary").and_then(Value::as_str).unwrap_or(""),
+            &z.binary_name,
+            &z.summary,
             &export_refs,
-            z.get("decompile_snippet").and_then(Value::as_str).unwrap_or(""),
+            &z.decompile_snippet,
             &xref_refs,
         ) {
             let _ = session.apply(&line);
@@ -684,6 +1688,9 @@ fn build_a2ui_payload(cfg: &SkyServerConfig) -> Result<Value> {
     Ok(json!({
         "schema_version": "v0.9.1",
         "source": state_source,
+        "job_id": live_job_id,
+        "job_status": worker_status,
+        "config_persisted": cfg_persisted,
         "snapshot": snapshot,
         "surface_count": surfaces.len(),
         "surfaces": surfaces,
@@ -762,6 +1769,23 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
   display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px;
   background: rgba(109,40,217,.3); border: 1px solid rgba(167,139,250,.35); margin: 2px 4px 2px 0;
 }}
+.rex-form {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }}
+.rex-form label {{ display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: #9ca3af; }}
+.rex-form input, .rex-form select {{
+  background: rgba(7,6,12,.9); color: #f5f3ff; border: 1px solid rgba(167,139,250,.35);
+  border-radius: 6px; padding: 5px 8px; font: 12px/1.2 ui-monospace,Consolas,monospace;
+}}
+.rex-actions {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }}
+.rex-btn {{
+  background: rgba(109,40,217,.35); color: #f5f3ff; border: 1px solid rgba(167,139,250,.45);
+  border-radius: 6px; padding: 5px 10px; font: 600 11px/1.2 system-ui,sans-serif; cursor: pointer;
+}}
+.rex-btn:hover:not(:disabled) {{ filter: brightness(1.15); }}
+.rex-btn:disabled {{ opacity: .45; cursor: not-allowed; }}
+.rex-btn-primary {{ background: linear-gradient(135deg,#7c3aed,#5b21b6); }}
+.rex-btn-danger {{ background: rgba(185,28,28,.45); border-color: rgba(248,113,113,.5); }}
+.rex-feedback {{ margin-top: 6px; font-size: 11px; min-height: 14px; color: #a7f3d0; }}
+.rex-feedback.err {{ color: #fca5a5; }}
 </style>
 <button id="rex-dock-btn" type="button" title="Open Sub-REx64 Generative UI">&#9889; {safe_title} UI</button>
 <aside id="rex-dock" aria-label="Sub-REx64 Generative UI">
@@ -783,27 +1807,116 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
   const body = document.getElementById('rex-dock-body');
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
   let pollId = 0;
-  const startPoll = () => {{ if (!pollId) pollId = setInterval(() => {{ if (dock.classList.contains('open')) load(); }}, 5000); }};
+  let lastMsg = '';
+  let lastMsgErr = false;
+  const isEditingConfig = () => {{
+    const active = document.activeElement;
+    if (!active) return false;
+    const tag = (active.tagName || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') return false;
+    const cfgCard = body.querySelector('[data-surface="rex64-config"]');
+    return !!(cfgCard && cfgCard.contains(active));
+  }};
+  const setFeedback = (el, msg, isErr) => {{
+    lastMsg = msg;
+    lastMsgErr = !!isErr;
+    if (el) {{
+      el.textContent = msg;
+      el.className = 'rex-feedback' + (isErr ? ' err' : '');
+    }}
+  }};
+  const startPoll = () => {{ if (!pollId) pollId = setInterval(() => {{ if (dock.classList.contains('open') && !isEditingConfig()) load(false); }}, 5000); }};
   const stopPoll = () => {{ if (pollId) {{ clearInterval(pollId); pollId = 0; }} }};
-  const toggle = () => {{ dock.classList.toggle('open'); if (dock.classList.contains('open')) {{ load(); startPoll(); }} else {{ stopPoll(); }} }};
+  const toggle = () => {{ dock.classList.toggle('open'); if (dock.classList.contains('open')) {{ load(true); startPoll(); }} else {{ stopPoll(); }} }};
   btn.addEventListener('click', toggle);
   close.addEventListener('click', () => {{ dock.classList.remove('open'); stopPoll(); }});
-  refresh.addEventListener('click', load);
-  async function load() {{
+  refresh.addEventListener('click', () => load(true));
+  async function postJobAction(jobId, action, fbEl) {{
+    try {{
+      const res = await fetch(`/api/jobs/${{encodeURIComponent(jobId)}}/${{encodeURIComponent(action)}}`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{}}),
+      }});
+      const out = await res.json().catch(() => ({{}}));
+      if (!res.ok || out.ok === false) {{
+        setFeedback(fbEl, `Job ${{action}} failed: ${{out.error || res.status}}`, true);
+        return;
+      }}
+      setFeedback(fbEl, `Job ${{jobId}} → ${{out.status || action}}`, false);
+      await load(true);
+    }} catch (err) {{
+      setFeedback(fbEl, `Job ${{action}} error: ${{err}}`, true);
+    }}
+  }}
+  async function applyConfigForm(formEl, fbEl) {{
+    const profileVal = String(formEl.elements.profile.value || 'balanced');
+    const envelope = {{
+      version: 'v0.9.1',
+      action: {{
+        name: 'apply_config',
+        surfaceId: 'rex64-config',
+        sourceComponentId: 'submit_btn',
+        timestamp: new Date().toISOString(),
+        context: {{
+          max_llm: String(formEl.elements.max_llm.value).trim(),
+          max_scan: String(formEl.elements.max_scan.value).trim(),
+          max_build: String(formEl.elements.max_build.value).trim(),
+          max_review: String(formEl.elements.max_review.value).trim(),
+          budget_usd: String(formEl.elements.budget_usd.value).trim(),
+          profile: [profileVal],
+          require_approval: true,
+        }},
+      }},
+    }};
+    try {{
+      const res = await fetch('/api/a2ui/action', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(envelope),
+      }});
+      const out = await res.json().catch(() => ({{}}));
+      if (!res.ok || out.ok === false) {{
+        setFeedback(fbEl, `Save failed: ${{out.error || res.status}}`, true);
+        return;
+      }}
+      setFeedback(fbEl, `Saved config (profile=${{profileVal}}, budget=$${{out.config ? out.config.budget_usd : ''}})`, false);
+      await load(true);
+    }} catch (err) {{
+      setFeedback(fbEl, `Save error: ${{err}}`, true);
+    }}
+  }}
+  async function load(force) {{
+    if (!force && isEditingConfig()) return;
     try {{
       const res = await fetch('/api/a2ui', {{ cache: 'no-store' }});
       const data = await res.json();
+      if (!force && isEditingConfig()) return;
       const s = data.snapshot || {{}};
       const pc = s.pc || {{}};
       const b = s.budget || {{}};
+      const jobId = data.job_id || '';
+      const jobControls = jobId
+        ? `<div class="rex-actions">
+             <button class="rex-btn" type="button" data-job-action="pause" data-job-id="${{esc(jobId)}}">Pause</button>
+             <button class="rex-btn rex-btn-primary" type="button" data-job-action="resume" data-job-id="${{esc(jobId)}}">Resume</button>
+             <button class="rex-btn rex-btn-danger" type="button" data-job-action="cancel" data-job-id="${{esc(jobId)}}">Cancel</button>
+           </div><div class="rex-feedback" id="rex-job-fb"></div>`
+        : '';
+      const cpuRow = pc.cpu_percent != null ? `<span>CPU</span><span>${{esc(pc.cpu_percent)}}%</span>` : '';
+      const ramRow = (pc.ram_used_gb != null && pc.ram_total_gb != null)
+        ? `<span>RAM</span><span>${{esc(pc.ram_used_gb)}} / ${{esc(pc.ram_total_gb)}} GB</span>`
+        : '';
       const parts = [];
       parts.push(`<div class="rex-card"><h3>Status (Truthful Source)</h3><div class="rex-kv">
-        <span>Worker</span><span>${{esc(data.source === 'state_file' ? s.run_id : 'IDLE — no worker running')}}</span>
+        <span>Worker</span><span>${{esc(data.source === 'state_file' ? (jobId ? jobId + ' (' + s.run_id + ')' : s.run_id) : 'IDLE — no worker running')}}</span>
         <span>Threads</span><span>${{esc(pc.logical_threads)}} logical</span>
+        ${{cpuRow}}
+        ${{ramRow}}
         <span>Host</span><span>${{esc(pc.host_label)}}</span>
         <span>Budget</span><span>${{b.limit_usd > 0 ? '$' + esc(b.spend_usd) + ' / $' + esc(b.limit_usd) : 'unset (no active job)'}}</span>
         <span>Tokens</span><span>${{b.token_limit > 0 ? esc(b.tokens_used) + ' / ' + esc(b.token_limit) : 'unset (no active job)'}}</span>
-      </div></div>`);
+      </div>${{jobControls}}</div>`);
       if (Array.isArray(s.stages)) {{
         parts.push(`<div class="rex-card"><h3>Loaded Files &amp; Worker</h3><div class="rex-kv">` +
           s.stages.map(st => `<span>${{esc(st.name)}}</span><span>${{esc(st.state)}}${{st.name === 'worker_loop' && st.detail ? ' — ' + esc(st.detail) : ''}}</span>`).join('') +
@@ -826,7 +1939,7 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
       }}
       for (const sf of (data.surfaces || [])) {{
         const dm = sf.dataModel || {{}};
-        let inner = `<div class="rex-card"><h3>A2UI &middot; ${{esc(sf.surfaceId)}}</h3>`;
+        let inner = `<div class="rex-card" data-surface="${{esc(sf.surfaceId)}}"><h3>A2UI &middot; ${{esc(sf.surfaceId)}}</h3>`;
         if (dm.fault_kind || dm.card_id) {{
           inner += `<div class="rex-kv" style="margin-bottom:6px"><span>Card</span><span>${{esc(dm.card_id || sf.surfaceId)}}</span><span>Fault</span><span>${{esc(dm.fault_kind || 'unknown')}}</span></div>`;
         }}
@@ -866,13 +1979,37 @@ fn inject_a2ui_dock(mut html: String, title: &str) -> String {
         }}
         if (dm.config && typeof dm.config === 'object') {{
           const c = dm.config;
-          const profile = Array.isArray(c.profile) ? c.profile.join(', ') : (c.profile ?? '');
-          inner += `<div class="rex-kv"><span>LLM</span><span>${{esc(c.max_llm)}}</span><span>Scan</span><span>${{esc(c.max_scan)}}</span><span>Build</span><span>${{esc(c.max_build)}}</span><span>Review</span><span>${{esc(c.max_review)}}</span><span>Budget</span><span>$${{esc(c.budget_usd)}}</span><span>Profile</span><span>${{esc(profile)}}</span></div>`;
+          const profile = Array.isArray(c.profile) ? (c.profile[0] || 'balanced') : String(c.profile || 'balanced');
+          inner += `<form id="rex-cfg-form" class="rex-form">
+            <label>Max LLM<input name="max_llm" type="number" min="1" max="64" value="${{esc(c.max_llm)}}" required></label>
+            <label>Max Scan<input name="max_scan" type="number" min="1" max="64" value="${{esc(c.max_scan)}}" required></label>
+            <label>Max Build<input name="max_build" type="number" min="1" max="64" value="${{esc(c.max_build)}}" required></label>
+            <label>Max Review<input name="max_review" type="number" min="1" max="64" value="${{esc(c.max_review)}}" required></label>
+            <label>Budget (USD)<input name="budget_usd" type="number" min="0" step="0.01" value="${{esc(c.budget_usd)}}" required></label>
+            <label>Profile<select name="profile">
+              <option value="fast"${{profile === 'fast' ? ' selected' : ''}}>Fast</option>
+              <option value="balanced"${{profile === 'balanced' ? ' selected' : ''}}>Balanced</option>
+              <option value="thorough"${{profile === 'thorough' ? ' selected' : ''}}>Thorough</option>
+            </select></label>
+            <div style="grid-column:1 / -1;display:flex;align-items:center;gap:8px;margin-top:4px">
+              <button class="rex-btn rex-btn-primary" type="submit">Apply Config</button>
+              <span class="rex-feedback${{lastMsgErr ? ' err' : ''}}" id="rex-cfg-fb">${{esc(lastMsg)}}</span>
+            </div>
+          </form>`;
         }}
         inner += `</div>`;
         parts.push(inner);
       }}
       body.innerHTML = parts.join('');
+      const cfgForm = document.getElementById('rex-cfg-form');
+      if (cfgForm) {{
+        const cfgFb = document.getElementById('rex-cfg-fb');
+        cfgForm.addEventListener('submit', (ev) => {{ ev.preventDefault(); applyConfigForm(cfgForm, cfgFb); }});
+      }}
+      const jobFb = document.getElementById('rex-job-fb');
+      for (const actBtn of body.querySelectorAll('[data-job-action]')) {{
+        actBtn.addEventListener('click', () => postJobAction(actBtn.dataset.jobId, actBtn.dataset.jobAction, jobFb));
+      }}
     }} catch (err) {{
       body.innerHTML = `<div class="rex-card"><h3>Error</h3><pre class="rex-pre">${{esc(err)}}</pre></div>`;
     }}
@@ -951,23 +2088,145 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
         return;
     }
     let mut if_none_match: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    let mut bad_content_length = false;
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
             break;
         }
-        if let Some((k, v)) = h.split_once(':')
-            && k.trim().eq_ignore_ascii_case("if-none-match")
-        {
-            if_none_match = Some(v.trim().trim_matches('"').to_string());
+        if let Some((k, v)) = h.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(val.trim_matches('"').to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                match val.parse::<usize>() {
+                    Ok(n) => content_length = Some(n),
+                    Err(_) => bad_content_length = true,
+                }
+            }
         }
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/");
-    let head_only = method == "HEAD";
 
+    if method == "OPTIONS" {
+        if !is_allowed_origin(origin.as_deref()) {
+            write_http(
+                &mut stream,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"forbidden origin"}"#,
+            );
+            return;
+        }
+        write_http(&mut stream, "204 No Content", "text/plain; charset=utf-8", b"");
+        return;
+    }
+
+    if method == "POST" {
+        if !is_allowed_origin(origin.as_deref()) {
+            write_http(
+                &mut stream,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"forbidden origin"}"#,
+            );
+            return;
+        }
+        if bad_content_length {
+            write_http(
+                &mut stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"invalid Content-Length"}"#,
+            );
+            return;
+        }
+        let body_len = content_length.unwrap_or(0);
+        if body_len > MAX_POST_BODY_BYTES {
+            write_http(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"payload too large (max 1 MiB)"}"#,
+            );
+            return;
+        }
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 && reader.read_exact(&mut body).is_err() {
+            write_http(
+                &mut stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"incomplete request body"}"#,
+            );
+            return;
+        }
+
+        if path == "/api/a2ui/action" {
+            let (status, resp) = handle_a2ui_action(&state.cfg, &body);
+            write_http(
+                &mut stream,
+                status,
+                "application/json; charset=utf-8",
+                resp.as_bytes(),
+            );
+            return;
+        }
+        if let Some(rest) = path.strip_prefix("/api/jobs/")
+            && let Some((job_id, action)) = rest.split_once('/')
+            && !job_id.is_empty()
+            && !action.contains('/')
+            && job_id != ".."
+        {
+            let (status, resp) = handle_job_action(&state.cfg, job_id, action, &body);
+            write_http(
+                &mut stream,
+                status,
+                "application/json; charset=utf-8",
+                resp.as_bytes(),
+            );
+            return;
+        }
+
+        if matches!(
+            path,
+            "/" | "/index.html"
+                | "/detail"
+                | "/run-dashboard.html"
+                | "/api/run"
+                | "/api/plan"
+                | "/api/catalog"
+                | "/api/graph"
+                | "/api/a2ui"
+                | "/api/config"
+                | "/api/structure"
+        ) {
+            write_http(
+                &mut stream,
+                "405 Method Not Allowed",
+                "application/json; charset=utf-8",
+                br#"{"error":"method not allowed"}"#,
+            );
+        } else {
+            write_http(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                br#"{"error":"not found"}"#,
+            );
+        }
+        return;
+    }
+
+    let head_only = method == "HEAD";
     if method != "GET" && method != "HEAD" {
         write_http(
             &mut stream,
@@ -1022,6 +2281,41 @@ fn handle_request(mut stream: TcpStream, state: &SkyState) {
                 body.as_bytes(),
             );
         }
+        "/api/structure" => {
+            let body = serde_json::to_string(&build_structure_payload(
+                state.cfg.plan_path.as_deref(),
+            ))
+            .unwrap_or_else(|_| "{}".to_string());
+            write_http_with_etag(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                head_only,
+                body.as_bytes(),
+            );
+        }
+        "/api/config" => {
+            let (mut val, persisted) = load_config_value(&state.cfg);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("persisted".to_string(), json!(persisted));
+            }
+            let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+            write_http_with_etag(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                None,
+                head_only,
+                body.as_bytes(),
+            );
+        }
+        "/api/a2ui/action" => write_http(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json; charset=utf-8",
+            br#"{"error":"method not allowed"}"#,
+        ),
         "/api/catalog" => write_http_with_etag(
             &mut stream,
             "200 OK",
@@ -1153,6 +2447,12 @@ pub fn run_sky_cli(args: &[String]) -> Result<String> {
                 i += 1;
                 cfg.state_path = Some(PathBuf::from(args.get(i).context("--state requires a path")?));
             }
+            "--config" => {
+                i += 1;
+                cfg.config_path = Some(PathBuf::from(
+                    args.get(i).context("--config requires a path")?,
+                ));
+            }
             "--graph" => {
                 i += 1;
                 cfg.graph_path = Some(PathBuf::from(args.get(i).context("--graph requires a path")?));
@@ -1171,7 +2471,7 @@ pub fn run_sky_cli(args: &[String]) -> Result<String> {
             }
             "--help" | "-h" => {
                 return Ok(
-                    "usage: sky [--host 127.0.0.1] [--port 8787] [--title NAME] [--plan plan.json] [--state state.json] [--graph graph.json] [--gate result.json] [--zword summary.json] [--cards cards.jsonl] [--assets dir]"
+                    "usage: sky [--host 127.0.0.1] [--port 8787] [--title NAME] [--plan plan.json] [--state state.json] [--config config.json] [--graph graph.json] [--gate result.json] [--zword summary.json] [--cards cards.jsonl] [--assets dir]"
                         .to_string(),
                 );
             }
@@ -1202,6 +2502,7 @@ mod tests {
             project: "Sub-REx64 Test".into(),
             plan_path: None,
             state_path: None,
+            config_path: None,
             graph_path: None,
             gate_path: None,
             zword_path: None,
@@ -1271,6 +2572,7 @@ mod tests {
             project: "Test".into(),
             plan_path: Some(plan_path),
             state_path: None,
+            config_path: None,
             graph_path: Some(graph_path),
             gate_path: None,
             zword_path: None,
@@ -1517,5 +2819,394 @@ mod tests {
 
         srv.join().expect("join");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.write_all(req.as_bytes()).expect("write");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read");
+        resp
+    }
+
+    fn resp_json(resp: &str) -> Value {
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {resp}"))
+    }
+
+    #[test]
+    fn post_a2ui_action_apply_config_persists_atomically() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-cfg-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let config_path = tmp.join("config.json");
+
+        let cfg = SkyServerConfig {
+            assets_dir,
+            config_path: Some(config_path.clone()),
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_request(stream, &st);
+                }
+            }
+        });
+
+        // 1. Valid apply_config envelope persists to disk
+        let action_body = json!({
+            "version": "v0.9.1",
+            "action": {
+                "name": "apply_config",
+                "surfaceId": "rex64-config",
+                "sourceComponentId": "submit_btn",
+                "timestamp": "2026-12-19T03:00:00Z",
+                "context": {
+                    "max_llm": "8",
+                    "max_scan": "12",
+                    "max_build": "3",
+                    "max_review": "5",
+                    "budget_usd": "42.50",
+                    "profile": ["thorough"],
+                    "require_approval": false
+                }
+            }
+        })
+        .to_string();
+        let post_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/a2ui/action HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{action_body}",
+                action_body.len()
+            ),
+        );
+        assert!(post_resp.starts_with("HTTP/1.1 200 OK"), "{post_resp}");
+        let post_json = resp_json(&post_resp);
+        assert_eq!(post_json["ok"], true);
+        assert!(config_path.is_file());
+
+        // 2. GET /api/config reflects saved values
+        let cfg_resp = send_http(addr, "GET /api/config HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(cfg_resp.starts_with("HTTP/1.1 200 OK"), "{cfg_resp}");
+        let cfg_json = resp_json(&cfg_resp);
+        assert_eq!(cfg_json["persisted"], true);
+        assert_eq!(cfg_json["max_llm"], 8);
+        assert_eq!(cfg_json["max_scan"], 12);
+        assert_eq!(cfg_json["max_build"], 3);
+        assert_eq!(cfg_json["max_review"], 5);
+        assert_eq!(cfg_json["budget_usd"], 42.5);
+        assert_eq!(cfg_json["profile"], "thorough");
+        assert_eq!(cfg_json["require_approval"], false);
+
+        // 3. GET /api/a2ui reflects saved values in snapshot and surface
+        let a2ui_resp = send_http(addr, "GET /api/a2ui HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(a2ui_resp.starts_with("HTTP/1.1 200 OK"), "{a2ui_resp}");
+        let a2ui_json = resp_json(&a2ui_resp);
+        assert_eq!(a2ui_json["snapshot"]["budget"]["limit_usd"], 42.5);
+        let cfg_dm = &a2ui_json["surfaces"]
+            .as_array()
+            .expect("surfaces")
+            .iter()
+            .find(|sf| sf["surfaceId"] == "rex64-config")
+            .expect("rex64-config")["dataModel"]["config"];
+        assert_eq!(cfg_dm["max_llm"], "8");
+        assert_eq!(cfg_dm["budget_usd"], "42.50");
+        assert_eq!(cfg_dm["profile"], json!(["thorough"]));
+        assert_eq!(cfg_dm["require_approval"], false);
+
+        // 4. Invalid JSON returns 400 Bad Request
+        let bad_body = "{not-json";
+        let bad_resp = send_http(
+            addr,
+            &format!(
+                "POST /api/a2ui/action HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        );
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"), "{bad_resp}");
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_job_pause_resume_cancel_updates_state_file() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-job-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let state_path = tmp.join("state.json");
+        let config_path = tmp.join("config.json");
+        fs::write(
+            &state_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "run_id": "run-1",
+                "job": {
+                    "job_id": "job-42",
+                    "status": "running",
+                    "phase": "rewrite",
+                    "pause": null,
+                    "events": []
+                },
+                "model": {
+                    "states": ["done", "running"],
+                    "current": 1,
+                    "paused": false,
+                    "terminal": false
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("state");
+
+        let cfg = SkyServerConfig {
+            assets_dir,
+            state_path: Some(state_path.clone()),
+            config_path: None, // verifies default sibling config.json resolution
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_request(stream, &st);
+                }
+            }
+        });
+
+        // 1. Pause
+        let r_pause = send_http(
+            addr,
+            "POST /api/jobs/job-42/pause HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_pause.starts_with("HTTP/1.1 200 OK"), "{r_pause}");
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(disk["job"]["status"], "paused");
+        assert_eq!(disk["model"]["paused"], true);
+        assert_eq!(disk["job"]["events"].as_array().unwrap().len(), 1);
+        let cfg_disk: Value =
+            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(cfg_disk["control"]["paused"], true);
+        assert_eq!(cfg_disk["control"]["cancelled"], false);
+
+        // 2. Resume
+        let r_resume = send_http(
+            addr,
+            "POST /api/jobs/job-42/resume HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_resume.starts_with("HTTP/1.1 200 OK"), "{r_resume}");
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(disk["job"]["status"], "running");
+        assert_eq!(disk["model"]["paused"], false);
+        assert_eq!(disk["job"]["events"].as_array().unwrap().len(), 2);
+
+        // 3. Cancel
+        let r_cancel = send_http(
+            addr,
+            "POST /api/jobs/job-42/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_cancel.starts_with("HTTP/1.1 200 OK"), "{r_cancel}");
+        let disk: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(disk["job"]["status"], "cancelled");
+        assert_eq!(disk["model"]["terminal"], true);
+        assert_eq!(disk["job"]["events"].as_array().unwrap().len(), 3);
+        let cfg_disk: Value =
+            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(cfg_disk["control"]["paused"], false);
+        assert_eq!(cfg_disk["control"]["cancelled"], true);
+
+        // 4. Unknown job ID returns 404
+        let r_missing = send_http(
+            addr,
+            "POST /api/jobs/no-such-job/pause HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(
+            r_missing.starts_with("HTTP/1.1 404 Not Found"),
+            "{r_missing}"
+        );
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_rejects_foreign_origin_and_oversized_body() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let cfg = SkyServerConfig {
+            assets_dir,
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_request(stream, &st);
+                }
+            }
+        });
+
+        // 1. Foreign origin -> 403 Forbidden
+        let r_origin = send_http(
+            addr,
+            "POST /api/a2ui/action HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_origin.starts_with("HTTP/1.1 403 Forbidden"), "{r_origin}");
+
+        // 2. Oversized Content-Length -> 413 Payload Too Large (header only, no allocation)
+        let r_big = send_http(
+            addr,
+            &format!(
+                "POST /api/a2ui/action HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                MAX_POST_BODY_BYTES + 1
+            ),
+        );
+        assert!(
+            r_big.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{r_big}"
+        );
+
+        // 3. Loopback origin is accepted past origin check (hits JSON validator -> 400)
+        let r_ok_origin = send_http(
+            addr,
+            "POST /api/a2ui/action HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:8787\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(
+            r_ok_origin.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_ok_origin}"
+        );
+
+        srv.join().expect("join");
+    }
+
+    #[test]
+    fn get_api_structure_returns_plan_relations() {
+        let assets_dir = default_assets_dir();
+        if !assets_dir.join("run-overview.html").is_file() {
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sub-rex64-sky-struct-test-{stamp}"));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let plan_path = tmp.join("plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_string(&json!({
+                "name": "StructTest",
+                "capabilities": [
+                    {"id": "cap_a", "label": "A", "parent": null, "files": ["a.rs"]},
+                    {"id": "cap_b", "label": "B", "parent": null, "files": ["b.rs"]}
+                ],
+                "understanding": {
+                    "relations": [
+                        {"source": "cap_a", "target": "cap_b", "kind": "calls"}
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("plan");
+
+        let cfg = SkyServerConfig {
+            assets_dir,
+            plan_path: Some(plan_path),
+            ..SkyServerConfig::default()
+        };
+        let state = Arc::new(build_state(&cfg).expect("build_state"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let st = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_request(stream, &st);
+            }
+        });
+
+        let resp = send_http(addr, "GET /api/structure HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let v = resp_json(&resp);
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["available"], true);
+        assert_eq!(v["capabilities"].as_array().unwrap().len(), 2);
+        assert_eq!(v["relations"].as_array().unwrap().len(), 1);
+        assert_eq!(v["relations"][0]["source"], "cap_a");
+        assert_eq!(v["relations"][0]["target"], "cap_b");
+
+        srv.join().expect("join");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zword_loader_accepts_raw_decompile_result() {
+        let raw_dec = json!({
+            "target_path": r"C:\bins\fixture.dll",
+            "target_sha256": "deadbeef",
+            "binary_id": "bin-1",
+            "query": "sub_140001000",
+            "status": "ok",
+            "analysis_status": "done",
+            "address": "0x140001000",
+            "function_name": "calc_hash",
+            "artifact_id": "art-1",
+            "graph_artifact_id": null,
+            "ir_status": "ok",
+            "ssa_status": "ok",
+            "decompile_status": "ok",
+            "line_count": 2,
+            "lines": [
+                {
+                    "text": "int calc_hash(int x) {",
+                    "source": {"address": "0x140001000", "bytes": "55", "size": 1},
+                    "control_address": "0x140001010",
+                    "control_source": null
+                },
+                {
+                    "text": "  return x ^ 0x5a; }",
+                    "source": {"address": "0x140001004", "bytes": "345a", "size": 2},
+                    "control_address": null,
+                    "control_source": null
+                }
+            ],
+            "pseudocode": "int calc_hash(int x) {\n  return x ^ 0x5a;\n}",
+            "raw": {}
+        });
+        let parsed = parse_zword_value(&raw_dec);
+        assert_eq!(parsed.binary_name, "fixture.dll");
+        assert!(parsed.summary.contains("calc_hash"));
+        assert!(parsed.summary.contains("0x140001000"));
+        assert_eq!(parsed.exports, vec!["calc_hash"]);
+        assert!(parsed.decompile_snippet.contains("return x ^ 0x5a;"));
+        assert!(parsed.xrefs.iter().any(|x| x.contains("0x140001010")));
+        assert!(parsed.xrefs.iter().any(|x| x == "0x140001000"));
     }
 }
