@@ -69,6 +69,14 @@ fn run() -> Result<()> {
     let command = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.is_empty() { &args[..] } else { &args[1..] };
     match command {
+        "--help" | "-h" | "help" => {
+            print!("{}", usage_text());
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("sub-nano-rust {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "inspect" => inspect(rest),
         "discover" => discover(rest),
         "plan" => plan(rest),
@@ -350,6 +358,39 @@ fn identity(args: &[String]) -> Result<()> {
     print_json(&result)
 }
 
+fn usage_text() -> &'static str {
+    r#"sub-nano-rust — native Rust controller, verification, PE analysis, and MCP server for Sub-REx64
+
+USAGE:
+    sub-nano-rust <COMMAND> [ARGS...]
+    sub-nano-rust --help | -h | help
+    sub-nano-rust --version | -V
+
+REPOSITORY & PLANNING (Nanolize-compatible):
+    inspect, discover, plan, count-tokens, prompts, workflow, scope-audit, identity
+
+FROZEN BASELINES & VERIFICATION:
+    baseline, verify, harness (run `sub-nano-rust harness --help` for subcommands)
+
+JOB & REVIEW LIFECYCLES:
+    job-tools, job-init, job-state, job-step, job-run, job-journal, job-artifact,
+    job-set-checks, job-candidate, review-init, review-status, review-submit,
+    review-step, review-run, review-cancel, review-hold, review-resume, review-cleanup,
+    review-events
+
+PE ANALYSIS & BENCHMARKING:
+    pe, pe-bench, codegraph, autofa
+    (`sub-nano-rust pe` expects one of: inspect, decompile, strings, xrefs, evidence, select, gate, fixture-check, job)
+
+SERVERS, RUN CONTROL & AGENT LOOPS:
+    serve (51-tool MCP stdio server), serve-pe (PE MCP stdio server), serve-run,
+    run-loop, chat, sky (local HTML/SSE run dashboard)
+
+Prompts for agent-backed commands go to stdin or the configured prompt argument.
+Configure CLI workers in agents.json (see agents.example.json); nothing runs unselected.
+"#
+}
+
 fn scope_audit(args: &[String]) -> Result<()> {
     let plan_path = value_arg(args, "--plan").context("--plan is required")?;
     let path = positional(args, &["--plan"]).unwrap_or_else(|| ".".into());
@@ -367,4 +408,25 @@ fn scope_audit(args: &[String]) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_surface_tests {
+    use super::*;
+
+    #[test]
+    fn usage_text_lists_core_subcommands() {
+        let text = usage_text();
+        for cmd in [
+            "inspect",
+            "serve",
+            "serve-run",
+            "pe",
+            "verify",
+            "harness",
+            "--version",
+        ] {
+            assert!(text.contains(cmd), "usage missing {cmd}");
+        }
+    }
 }

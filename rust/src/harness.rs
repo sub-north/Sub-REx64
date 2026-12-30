@@ -1181,15 +1181,19 @@ mod tests {
     }
 
     fn archived_gate_result_path() -> PathBuf {
-        let candidates = [
-            r"C:\Users\user\Documents\. .nano-rust\archive\publish-snapshots\subnano-ultra-publish\results\gate-rust-cpp\result.json",
-            r"C:\Users\user\Documents\. .nano-rust\repos\sub-nano-ultra\results\gate-rust-cpp\result.json",
-        ];
-        candidates
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-            .expect("archived gate-rust-cpp/result.json should exist")
+        if let Some(custom) = std::env::var_os("SUB_NANO_GATE_FIXTURE") {
+            let path = PathBuf::from(custom);
+            assert!(path.is_file(), "SUB_NANO_GATE_FIXTURE not found: {}", path.display());
+            return path;
+        }
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/gate-rust-cpp/result.json");
+        assert!(
+            path.is_file(),
+            "committed gate fixture missing at {}",
+            path.display()
+        );
+        path
     }
 
     fn vec_strings(items: &[&str]) -> Vec<String> {

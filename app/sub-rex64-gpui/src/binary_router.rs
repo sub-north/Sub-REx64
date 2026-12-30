@@ -281,32 +281,50 @@ pub fn find_ilspycmd() -> Option<PathBuf> {
     None
 }
 
-/// Returns the `zword` executable path if present via `ZWORD_BIN`, `PATH`, or
-/// `$USERPROFILE/Desktop/RE/zword/bin/zword.exe`.
+/// Returns the `zword` executable path if present via `ZWORD_BIN`, next to the
+/// running executable (`zword.exe` or `zword/zword.exe`), or on `PATH`.
 pub fn find_zword_exe() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ZWORD_BIN").map(PathBuf::from)
-        && p.is_file()
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let env_bin = std::env::var_os("ZWORD_BIN").map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    resolve_zword_from(
+        env_bin.as_deref(),
+        exe_dir.as_deref(),
+        path_env.as_deref(),
+        |p| p.is_file(),
+    )
+}
+
+fn resolve_zword_from<F>(
+    env_bin: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    mut exists: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    if let Some(p) = env_bin.filter(|p| !p.as_os_str().is_empty())
+        && exists(p)
     {
-        return Some(p);
+        return Some(p.to_path_buf());
     }
     let name = if cfg!(windows) { "zword.exe" } else { "zword" };
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join(name);
-            if cand.is_file() {
+    if let Some(dir) = exe_dir {
+        for cand in [dir.join(name), dir.join("zword").join(name)] {
+            if exists(&cand) {
                 return Some(cand);
             }
         }
     }
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let desk = PathBuf::from(home)
-            .join("Desktop")
-            .join("RE")
-            .join("zword")
-            .join("bin")
-            .join(name);
-        if desk.is_file() {
-            return Some(desk);
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let cand = dir.join(name);
+            if exists(&cand) {
+                return Some(cand);
+            }
         }
     }
     None
@@ -1043,6 +1061,39 @@ mod tests {
         let mut single_file = synthetic_pe64(false);
         single_file.extend_from_slice(&DOTNET_SINGLE_FILE_SIGNATURE);
         assert_eq!(classify_bytes(&single_file), BinaryKind::DotNetSingleFile);
+    }
+
+    #[test]
+    fn resolves_bundled_zword_and_env_priority() {
+        let exe_dir = Path::new(r"C:\tools\Sub-REx64");
+        let flat = exe_dir.join("zword.exe");
+        let nested = exe_dir.join("zword").join("zword.exe");
+        let env_p = Path::new(r"C:\custom\zword.exe");
+        let path_hit = Path::new(r"C:\onpath\zword.exe");
+        let path_env = std::ffi::OsStr::new(r"C:\onpath");
+
+        assert_eq!(
+            resolve_zword_from(None, Some(exe_dir), None, |p| p == nested),
+            Some(nested.to_path_buf())
+        );
+        assert_eq!(
+            resolve_zword_from(None, Some(exe_dir), None, |p| p == flat || p == nested),
+            Some(flat.to_path_buf())
+        );
+        assert_eq!(
+            resolve_zword_from(Some(env_p), Some(exe_dir), None, |p| p == nested),
+            Some(nested.to_path_buf()),
+            "non-existent ZWORD_BIN is skipped rather than returned"
+        );
+        assert_eq!(
+            resolve_zword_from(Some(env_p), Some(exe_dir), None, |p| p == env_p || p == nested),
+            Some(env_p.to_path_buf())
+        );
+        assert_eq!(
+            resolve_zword_from(None, None, Some(path_env), |p| p == path_hit),
+            Some(path_hit.to_path_buf())
+        );
+        assert_eq!(resolve_zword_from(None, None, None, |_| false), None);
     }
 
     #[test]

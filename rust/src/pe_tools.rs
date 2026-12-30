@@ -44,8 +44,7 @@ pub const ZWORD_STORE_ENV: &str = "ZWORD_STORE";
 pub const DEFAULT_ZWORD_STORE_REL: &str = r"zword\sub-nano-store";
 
 /// Default relative path (from workspace root) to the Windows x64 PE fixture source.
-pub const DEFAULT_FIXTURE_C_REL: &str =
-    r"archive\publish-snapshots\subnano-ultra-publish\benchmarks\windows-x64-pe\fixture.c";
+pub const DEFAULT_FIXTURE_C_REL: &str = r"benchmarks\windows-x64-pe\fixture.c";
 
 /// Exact list of the 8 PE MCP tool names (strictly disjoint from Nanolize's 51 tools).
 pub const PE_TOOL_NAMES: [&str; 8] = [
@@ -1314,13 +1313,18 @@ pub struct FixtureCheckReport {
     pub raw_output: String,
 }
 
-/// Locate the archived `fixture.c` source file if present.
+/// Locate the committed or bundled `fixture.c` source file if present.
 pub fn default_fixture_c_path() -> Option<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors().take(6) {
             roots.push(anc.to_path_buf());
         }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        roots.push(exe_dir.to_path_buf());
     }
     if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
         for anc in Path::new(manifest).ancestors().take(5) {
@@ -2006,28 +2010,9 @@ pub fn run_pe_cli(args: &[String]) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn workspace_root() -> Option<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            for anc in cwd.ancestors().take(6) {
-                candidates.push(anc.to_path_buf());
-            }
-        }
-        if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-            for anc in Path::new(manifest).ancestors().take(5) {
-                candidates.push(anc.to_path_buf());
-            }
-        }
-        candidates
-            .into_iter()
-            .find(|p| p.join(DEFAULT_FIXTURE_C_REL).is_file())
-    }
-
     fn archived_gate_path() -> Option<PathBuf> {
-        let root = workspace_root()?;
-        let p = root.join(
-            r"archive\publish-snapshots\subnano-ultra-publish\results\gate-rust-cpp\result.json",
-        );
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/gate-rust-cpp/result.json");
         p.is_file().then_some(p)
     }
 
@@ -2165,10 +2150,7 @@ mod tests {
 
     #[test]
     fn pe_select_and_pe_gate_run_end_to_end() {
-        let Some(gate_path) = archived_gate_path() else {
-            eprintln!("skipping archived gate test: result.json not found");
-            return;
-        };
+        let gate_path = archived_gate_path().expect("committed gate result fixture missing");
         let gate_str = gate_path.to_string_lossy().into_owned();
 
         // pe_select with emit_inc
@@ -2216,10 +2198,7 @@ mod tests {
 
     #[test]
     fn pe_job_recipe_roundtrip_and_tamper_detection() {
-        let Some(gate_path) = archived_gate_path() else {
-            eprintln!("skipping job recipe test: result.json not found");
-            return;
-        };
+        let gate_path = archived_gate_path().expect("committed gate result fixture missing");
         let tmp = TempDirGuard::create("pe-job-test").unwrap();
         let job_dir = tmp.path.join("recipe-job");
 
@@ -2274,10 +2253,7 @@ mod tests {
         assert!(run_pe_cli(&s(&["pe", "gate", "result.json"])).is_err()); // missing --out
         assert!(run_pe_cli(&s(&["pe", "select", "result.json", "--min-improvement", "-1"])).is_err());
 
-        let Some(gate_path) = archived_gate_path() else {
-            eprintln!("skipping archived CLI test: result.json not found");
-            return;
-        };
+        let gate_path = archived_gate_path().expect("committed gate result fixture missing");
         let gate_str = gate_path.to_string_lossy().into_owned();
 
         // select JSON (with leading "pe")

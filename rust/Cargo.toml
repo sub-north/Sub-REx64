@@ -1,8 +1,10 @@
 [package]
 name = "sub-nano-rust"
-version = "1.0.0"
+version = "0.2.0"
 edition = "2024"
+description = "Native Rust reverse-engineering and evidence-gated multi-agent controller and MCP server (Sub-REx64)"
 license = "Apache-2.0"
+repository = "https://github.com/sub-north/Sub-REx64"
 publish = false
 
 [dependencies]
@@ -14,8 +16,10 @@ ignore = "0.4"
 regex = "1"
 tiktoken-rs = "0.9"
 encoding_rs = "0.8"
-rustpython-parser = { version = "0.4", features = ["location"] }
-rustpython-ast = { version = "0.4", features = ["location"] }
+# Use num-bigint (MIT/Apache-2.0) instead of default malachite-bigint (LGPL-3.0-only)
+# so distributed binaries do not statically link LGPL-3.0-only code.
+rustpython-parser = { version = "0.4", default-features = false, features = ["location", "num-bigint"] }
+rustpython-ast = { version = "0.4", default-features = false, features = ["location", "num-bigint"] }
 toml = "1"
 tree-sitter = "0.25"
 tree-sitter-typescript = "0.23"

@@ -1,0 +1,3 @@
+# Reviewed findings allowlist for Zword's scripts/publication_check.py.
+# Intentionally zero entries: Sub-REx64 requires user-path, host-name, email,
+# private-subject, and proprietary-listing to all be zero without allowlisting.

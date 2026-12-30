@@ -2,8 +2,11 @@
 
 [package]
 name = "sub-rex64-gpui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Native GPUI desktop interface for Sub-REx64 reverse-engineering and multi-agent orchestration"
+license = "Apache-2.0"
+repository = "https://github.com/sub-north/Sub-REx64"
 publish = false
 
 [dependencies]

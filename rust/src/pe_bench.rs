@@ -1925,8 +1925,8 @@ mod tests {
     #[test]
     fn escapes_c_string_paths() {
         assert_eq!(
-            escape_c_string_literal(r#"C:\Users\user\Desktop\RE\"zword".exe"#),
-            r#"C:\\Users\\user\\Desktop\\RE\\\"zword\".exe"#
+            escape_c_string_literal(r#"C:\Users\Alice\Tools\"zword".exe"#),
+            r#"C:\\Users\\Alice\\Tools\\\"zword\".exe"#
         );
     }
 

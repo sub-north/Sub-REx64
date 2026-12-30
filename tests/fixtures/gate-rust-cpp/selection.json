@@ -1,0 +1,236 @@
+{
+  "gate": "zword\\subnano\\results\\gate-rust-cpp\\result.json",
+  "gate_sha256": "661516693673c30a03aca173c497c366881eb36ecb467a325e6f280560e4e595",
+  "thresholds": {
+    "min_improvement": 0.05,
+    "max_regression": 0.1
+  },
+  "labels": {
+    "original": "Original Zword",
+    "rust": "SubNano Rust",
+    "cpp": "SubNano C++"
+  },
+  "functions": [
+    {
+      "function": "zAdd",
+      "implementation": "rust",
+      "reason": "fastest verified candidate",
+      "metrics": {
+        "wall_s": 0.015688600004068576,
+        "cpu_s": 0.015625,
+        "peak_mib": 2.5859375
+      },
+      "improvements": {
+        "wall": 0.8545342268844085,
+        "cpu": 0.75,
+        "memory": 0.4868217054263566
+      },
+      "regressions": {
+        "wall": -0.8545342268844085,
+        "cpu": -0.75,
+        "memory": -0.4868217054263566
+      },
+      "original_metrics": {
+        "wall_s": 0.10785080000641756,
+        "cpu_s": 0.0625,
+        "peak_mib": 5.0390625
+      },
+      "rejected": [
+        {
+          "implementation": "cpp",
+          "reason": "slower than selected candidate",
+          "metrics": {
+            "wall_s": 0.015710699997725897,
+            "cpu_s": 0.015625,
+            "peak_mib": 3.14453125
+          }
+        }
+      ]
+    },
+    {
+      "function": "zMix",
+      "implementation": "cpp",
+      "reason": "fastest verified candidate",
+      "metrics": {
+        "wall_s": 0.015110400003322866,
+        "cpu_s": 0.015625,
+        "peak_mib": 3.1484375
+      },
+      "improvements": {
+        "wall": 0.8573106748533177,
+        "cpu": 0.75,
+        "memory": 0.36982017200938233
+      },
+      "regressions": {
+        "wall": -0.8573106748533177,
+        "cpu": -0.75,
+        "memory": -0.36982017200938233
+      },
+      "original_metrics": {
+        "wall_s": 0.10589720000280067,
+        "cpu_s": 0.0625,
+        "peak_mib": 4.99609375
+      },
+      "rejected": [
+        {
+          "implementation": "rust",
+          "reason": "slower than selected candidate",
+          "metrics": {
+            "wall_s": 0.015332199996919371,
+            "cpu_s": 0.015625,
+            "peak_mib": 2.59765625
+          }
+        }
+      ]
+    },
+    {
+      "function": "zSumTo",
+      "implementation": "rust",
+      "reason": "fastest verified candidate",
+      "metrics": {
+        "wall_s": 0.016396200000599492,
+        "cpu_s": 0.0,
+        "peak_mib": 2.58203125
+      },
+      "improvements": {
+        "wall": 0.8445120910367728,
+        "cpu": 1.0,
+        "memory": 0.4988627748294162
+      },
+      "regressions": {
+        "wall": -0.8445120910367728,
+        "cpu": -1.0,
+        "memory": -0.4988627748294162
+      },
+      "original_metrics": {
+        "wall_s": 0.1054500000027474,
+        "cpu_s": 0.078125,
+        "peak_mib": 5.15234375
+      },
+      "rejected": [
+        {
+          "implementation": "cpp",
+          "reason": "slower than selected candidate",
+          "metrics": {
+            "wall_s": 0.016405700000177603,
+            "cpu_s": 0.0,
+            "peak_mib": 3.140625
+          }
+        }
+      ]
+    },
+    {
+      "function": "zLoop",
+      "implementation": "cpp",
+      "reason": "fastest verified candidate",
+      "metrics": {
+        "wall_s": 0.016145900000992697,
+        "cpu_s": 0.0,
+        "peak_mib": 3.15625
+      },
+      "improvements": {
+        "wall": 0.855377256655999,
+        "cpu": 1.0,
+        "memory": 0.3716951788491446
+      },
+      "regressions": {
+        "wall": -0.855377256655999,
+        "cpu": -1.0,
+        "memory": -0.3716951788491446
+      },
+      "original_metrics": {
+        "wall_s": 0.11164149999967776,
+        "cpu_s": 0.046875,
+        "peak_mib": 5.0234375
+      },
+      "rejected": [
+        {
+          "implementation": "rust",
+          "reason": "slower than selected candidate",
+          "metrics": {
+            "wall_s": 0.016605799995886628,
+            "cpu_s": 0.015625,
+            "peak_mib": 2.58203125
+          }
+        }
+      ]
+    },
+    {
+      "function": "zSwitch",
+      "implementation": "cpp",
+      "reason": "fastest verified candidate",
+      "metrics": {
+        "wall_s": 0.016299200004141312,
+        "cpu_s": 0.0,
+        "peak_mib": 3.13671875
+      },
+      "improvements": {
+        "wall": 0.8507024656008668,
+        "cpu": 1.0,
+        "memory": 0.3846743295019157
+      },
+      "regressions": {
+        "wall": -0.8507024656008668,
+        "cpu": -1.0,
+        "memory": -0.3846743295019157
+      },
+      "original_metrics": {
+        "wall_s": 0.10917260000132956,
+        "cpu_s": 0.0625,
+        "peak_mib": 5.09765625
+      },
+      "rejected": [
+        {
+          "implementation": "rust",
+          "reason": "slower than selected candidate",
+          "metrics": {
+            "wall_s": 0.01774209999712184,
+            "cpu_s": 0.015625,
+            "peak_mib": 2.59375
+          }
+        }
+      ]
+    },
+    {
+      "function": "zStore",
+      "implementation": "cpp",
+      "reason": "fastest verified candidate",
+      "metrics": {
+        "wall_s": 0.01478040000074543,
+        "cpu_s": 0.015625,
+        "peak_mib": 3.140625
+      },
+      "improvements": {
+        "wall": 0.8500731862367003,
+        "cpu": 0.75,
+        "memory": 0.37867078825347755
+      },
+      "regressions": {
+        "wall": -0.8500731862367003,
+        "cpu": -0.75,
+        "memory": -0.37867078825347755
+      },
+      "original_metrics": {
+        "wall_s": 0.09858410000015283,
+        "cpu_s": 0.0625,
+        "peak_mib": 5.0546875
+      },
+      "rejected": [
+        {
+          "implementation": "rust",
+          "reason": "slower than selected candidate",
+          "metrics": {
+            "wall_s": 0.015098299998498987,
+            "cpu_s": 0.015625,
+            "peak_mib": 2.58984375
+          }
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "original": 0,
+    "rust": 2,
+    "cpp": 4
+  }
+}

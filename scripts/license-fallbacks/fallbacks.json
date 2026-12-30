@@ -1,0 +1,102 @@
+{
+  "accesskit@0.24.1": [
+    "texts/accesskit__0.24.1__LICENSE-MIT.txt",
+    "texts/accesskit__0.24.1__LICENSE-APACHE.txt"
+  ],
+  "accesskit@0.25.2": [
+    "texts/accesskit__0.25.2__LICENSE-MIT.txt",
+    "texts/accesskit__0.25.2__LICENSE-APACHE.txt"
+  ],
+  "accesskit_consumer@0.38.0": [
+    "texts/accesskit_consumer__0.38.0__LICENSE-MIT.txt",
+    "texts/accesskit_consumer__0.38.0__LICENSE-APACHE.txt"
+  ],
+  "accesskit_consumer@0.39.3": [
+    "texts/accesskit_consumer__0.39.3__LICENSE-MIT.txt",
+    "texts/accesskit_consumer__0.39.3__LICENSE-APACHE.txt"
+  ],
+  "accesskit_windows@0.34.0": [
+    "texts/accesskit_windows__0.34.0__LICENSE-MIT.txt",
+    "texts/accesskit_windows__0.34.0__LICENSE-APACHE.txt"
+  ],
+  "accesskit_windows@0.35.3": [
+    "texts/accesskit_windows__0.35.3__LICENSE-MIT.txt",
+    "texts/accesskit_windows__0.35.3__LICENSE-APACHE.txt"
+  ],
+  "gpui-kit@1.2.0": [
+    "texts/gpui-kit__1.2.0__LICENSE-APACHE.txt"
+  ],
+  "lyon_geom@1.0.20": [
+    "texts/lyon_geom__1.0.20__LICENSE-MIT.txt",
+    "texts/lyon_geom__1.0.20__LICENSE-APACHE.txt"
+  ],
+  "lyon_path@1.0.19": [
+    "texts/lyon_path__1.0.19__LICENSE-MIT.txt",
+    "texts/lyon_path__1.0.19__LICENSE-APACHE.txt"
+  ],
+  "mac@0.1.1": [
+    "texts/mac__0.1.1__LICENSE-MIT.txt"
+  ],
+  "profiling-procmacros@1.0.18": [
+    "texts/profiling-procmacros__1.0.18__LICENSE-MIT.txt",
+    "texts/profiling-procmacros__1.0.18__LICENSE-APACHE.txt"
+  ],
+  "profiling@1.0.18": [
+    "texts/profiling__1.0.18__LICENSE-MIT.txt",
+    "texts/profiling__1.0.18__LICENSE-APACHE.txt"
+  ],
+  "rust-i18n-macro@4.2.4": [
+    "texts/rust-i18n-macro__4.2.4__LICENSE.txt"
+  ],
+  "rust-i18n-support@4.2.4": [
+    "texts/rust-i18n-support__4.2.4__LICENSE.txt"
+  ],
+  "rustpython-ast@0.4.0": [
+    "texts/rustpython-ast__0.4.0__LICENSE.txt"
+  ],
+  "rustpython-parser-core@0.4.0": [
+    "texts/rustpython-parser-core__0.4.0__LICENSE.txt"
+  ],
+  "rustpython-parser@0.4.0": [
+    "texts/rustpython-parser__0.4.0__LICENSE.txt"
+  ],
+  "seahash@4.1.0": [
+    "texts/seahash__4.1.0__LICENSE.txt"
+  ],
+  "svg_fmt@0.4.5": [
+    "texts/svg_fmt__0.4.5__LICENSE.txt"
+  ],
+  "taffy@0.16.1": [
+    "texts/taffy__0.16.1__LICENSE.txt"
+  ],
+  "tiktoken-rs@0.9.1": [
+    "texts/tiktoken-rs__0.9.1__LICENSE.txt"
+  ],
+  "tree-sitter-typescript@0.23.2": [
+    "texts/tree-sitter-typescript__0.23.2__LICENSE.txt"
+  ],
+  "unic-char-property@0.9.0": [
+    "texts/unic-char-property__0.9.0__LICENSE-MIT.txt",
+    "texts/unic-char-property__0.9.0__LICENSE-APACHE.txt"
+  ],
+  "unic-char-range@0.9.0": [
+    "texts/unic-char-range__0.9.0__LICENSE-MIT.txt",
+    "texts/unic-char-range__0.9.0__LICENSE-APACHE.txt"
+  ],
+  "unic-common@0.9.0": [
+    "texts/unic-common__0.9.0__LICENSE-MIT.txt",
+    "texts/unic-common__0.9.0__LICENSE-APACHE.txt"
+  ],
+  "unic-emoji-char@0.9.0": [
+    "texts/unic-emoji-char__0.9.0__LICENSE-MIT.txt",
+    "texts/unic-emoji-char__0.9.0__LICENSE-APACHE.txt"
+  ],
+  "unic-ucd-ident@0.9.0": [
+    "texts/unic-ucd-ident__0.9.0__LICENSE-MIT.txt",
+    "texts/unic-ucd-ident__0.9.0__LICENSE-APACHE.txt"
+  ],
+  "unic-ucd-version@0.9.0": [
+    "texts/unic-ucd-version__0.9.0__LICENSE-MIT.txt",
+    "texts/unic-ucd-version__0.9.0__LICENSE-APACHE.txt"
+  ]
+}

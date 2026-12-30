@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" role="img" aria-label="Sub-REx64 architecture and data flow">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0c0a14"/><stop offset="1" stop-color="#160f24"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#a259ff"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#4adea6"/>
+    </marker>
+  </defs>
+  <rect width="1600" height="900" rx="20" fill="url(#bg)"/>
+  <text x="40" y="56" font-family="Segoe UI, Arial, sans-serif" font-size="32" font-weight="700" fill="#f5f1ff">Sub-REx64 v0.2.0 — Architecture &amp; Data Flow</text>
+  <text x="40" y="88" font-family="Segoe UI, Arial, sans-serif" font-size="18" fill="#a598be">Two native Rust processes, explicit scope selection, external CLI workers, and evidence-gated verification.</text>
+
+  <!-- Column headers -->
+  <text x="230" y="130" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#c48cff">INPUTS</text>
+  <text x="540" y="130" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#c48cff">INTERFACE &amp; ROUTING</text>
+  <text x="900" y="130" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#c48cff">ORCHESTRATION (CONTROLLER)</text>
+  <text x="1260" y="130" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700" fill="#c48cff">WORKERS &amp; DECOMPILERS</text>
+
+  <!-- Column 1: Inputs -->
+  <rect x="40" y="156" width="380" height="130" rx="14" fill="#191328" stroke="#3a285c"/>
+  <text x="60" y="190" font-family="Segoe UI, sans-serif" font-size="20" font-weight="700" fill="#f5f1ff">Native PE binaries</text>
+  <text x="60" y="222" font-family="Segoe UI, sans-serif" font-size="16" fill="#a598be">PE32 / PE32+ .exe, .dll, .sys</text>
+  <text x="60" y="252" font-family="Segoe UI, sans-serif" font-size="15" fill="#a598be">Routed to Zword via binary_router</text>
+
+  <rect x="40" y="310" width="380" height="130" rx="14" fill="#191328" stroke="#3a285c"/>
+  <text x="60" y="344" font-family="Segoe UI, sans-serif" font-size="20" font-weight="700" fill="#f5f1ff">.NET assemblies &amp; bundles</text>
+  <text x="60" y="376" font-family="Segoe UI, sans-serif" font-size="16" fill="#a598be">CLR header + single-file bundle magic</text>
+  <text x="60" y="406" font-family="Segoe UI, sans-serif" font-size="15" fill="#a598be">Unpacked via external ilspycmd</text>
+
+  <rect x="40" y="464" width="380" height="130" rx="14" fill="#191328" stroke="#3a285c"/>
+  <text x="60" y="498" font-family="Segoe UI, sans-serif" font-size="20" font-weight="700" fill="#f5f1ff">Source repositories</text>
+  <text x="60" y="530" font-family="Segoe UI, sans-serif" font-size="16" fill="#a598be">Python / JS / TS inspection &amp; scope</text>
+  <text x="60" y="560" font-family="Segoe UI, sans-serif" font-size="15" fill="#a598be">Nanolize-compatible CLI contracts</text>
+
+  <!-- Column 2: GUI and controller -->
+  <rect x="470" y="156" width="390" height="196" rx="14" fill="#211738" stroke="#a259ff" stroke-width="2"/>
+  <text x="490" y="192" font-family="Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#f5f1ff">sub-rex64-gpui.exe (desktop UI)</text>
+  <text x="490" y="224" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8cef0">gpui-kit 1.2.0 · progressive graph</text>
+  <text x="490" y="252" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8cef0">Binary router · semantic zoom · hubs</text>
+  <text x="490" y="280" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8cef0">Worker drawer W0..W63 · LED status</text>
+  <text x="490" y="314" font-family="Segoe UI, sans-serif" font-size="15" fill="#4adea6">Native PC telemetry every 400 ms</text>
+
+  <rect x="470" y="400" width="390" height="194" rx="14" fill="#211738" stroke="#a259ff" stroke-width="2"/>
+  <text x="490" y="436" font-family="Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#f5f1ff">sub-nano-rust.exe (CLI / MCP)</text>
+  <text x="490" y="468" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8cef0">serve: MCP stdio (51-tool catalog)</text>
+  <text x="490" y="496" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8cef0">serve-pe: 8 PE MCP tools</text>
+  <text x="490" y="524" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8cef0">inspect / discover / plan / verify</text>
+  <text x="490" y="558" font-family="Segoe UI, sans-serif" font-size="15" fill="#a598be">sky: local HTML dashboard server</text>
+
+  <!-- Column 3: run_control -->
+  <rect x="910" y="156" width="360" height="438" rx="16" fill="#191328" stroke="#5a3d8a"/>
+  <text x="930" y="194" font-family="Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#f5f1ff">run_control / serve-run</text>
+  <text x="930" y="226" font-family="Segoe UI, sans-serif" font-size="16" fill="#c48cff">Stage machine &amp; scope gates</text>
+  <text x="930" y="256" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• Discovered ≠ Selected</text>
+  <text x="930" y="282" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• Freeze checks before rewrite</text>
+  <text x="930" y="308" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• Queue: decompile → rewrite</text>
+  <text x="930" y="334" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">  → verify → deliver</text>
+  <text x="930" y="372" font-family="Segoe UI, sans-serif" font-size="16" fill="#c48cff">Worker &amp; budget control</text>
+  <text x="930" y="402" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• Worker slots, AIMD scaler</text>
+  <text x="930" y="428" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• Bounded retries &amp; holds</text>
+  <text x="930" y="466" font-family="Segoe UI, sans-serif" font-size="16" fill="#c48cff">Evidence &amp; persistence</text>
+  <text x="930" y="496" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• run.json / commands.jsonl</text>
+  <text x="930" y="522" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• SHA-256 artifact ledger</text>
+  <text x="930" y="548" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">• Pause / resume / cancel</text>
+
+  <!-- Column 4: workers, zword, ilspy -->
+  <rect x="1310" y="156" width="250" height="130" rx="14" fill="#191328" stroke="#3a285c"/>
+  <text x="1326" y="190" font-family="Segoe UI, sans-serif" font-size="19" font-weight="700" fill="#f5f1ff">Zword fork (bundled)</text>
+  <text x="1326" y="220" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">zword/zword.exe + zword-mcp</text>
+  <text x="1326" y="246" font-family="Segoe UI, sans-serif" font-size="14" fill="#a598be">VEX.128 lift extensions</text>
+  <text x="1326" y="272" font-family="Segoe UI, sans-serif" font-size="14" fill="#a598be">Store cache · --store</text>
+
+  <rect x="1310" y="310" width="250" height="118" rx="14" fill="#191328" stroke="#3a285c"/>
+  <text x="1326" y="344" font-family="Segoe UI, sans-serif" font-size="19" font-weight="700" fill="#f5f1ff">CLI agents (external)</text>
+  <text x="1326" y="374" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">codex · claude · agy</text>
+  <text x="1326" y="402" font-family="Segoe UI, sans-serif" font-size="14" fill="#a598be">agents.json (stdin prompts)</text>
+
+  <rect x="1310" y="452" width="250" height="142" rx="14" fill="#191328" stroke="#3a285c"/>
+  <text x="1326" y="486" font-family="Segoe UI, sans-serif" font-size="19" font-weight="700" fill="#f5f1ff">Verification gates</text>
+  <text x="1326" y="516" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">rustc / Cargo tests</text>
+  <text x="1326" y="544" font-family="Segoe UI, sans-serif" font-size="15" fill="#d8cef0">Frozen behavior checks</text>
+  <text x="1326" y="572" font-family="Segoe UI, sans-serif" font-size="14" fill="#a598be">JUnit / scenario runners</text>
+
+  <!-- Bottom flow: evidence outputs -->
+  <rect x="470" y="664" width="1090" height="140" rx="16" fill="#13241f" stroke="#4adea6" stroke-width="1.5"/>
+  <text x="494" y="704" font-family="Segoe UI, sans-serif" font-size="21" font-weight="700" fill="#4adea6">Verified outputs &amp; boundaries</text>
+  <text x="494" y="738" font-family="Segoe UI, sans-serif" font-size="16" fill="#d8f5e8">Function graphs + evidence rows  |  Rewritten Rust + check logs + test counts  |  Selection matrix (pe select / pe gate)</text>
+  <text x="494" y="770" font-family="Segoe UI, sans-serif" font-size="15" fill="#a8cfc0">Gate pass = compiles + passes frozen behavior checks on tested inputs. Not a claim of byte-identical binary matching or full source recovery.</text>
+
+  <!-- Arrows -->
+  <line x1="420" y1="221" x2="468" y2="221" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="420" y1="375" x2="468" y2="375" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="420" y1="529" x2="468" y2="529" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="665" y1="352" x2="665" y2="398" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="860" y1="300" x2="908" y2="300" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="860" y1="490" x2="908" y2="490" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="1270" y1="221" x2="1308" y2="221" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="1270" y1="369" x2="1308" y2="369" stroke="#a259ff" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="1270" y1="523" x2="1308" y2="523" stroke="#4adea6" stroke-width="3" marker-end="url(#arrow-green)"/>
+  <line x1="1435" y1="594" x2="1435" y2="662" stroke="#4adea6" stroke-width="3" marker-end="url(#arrow-green)"/>
+  <line x1="1080" y1="594" x2="1080" y2="662" stroke="#4adea6" stroke-width="3" marker-end="url(#arrow-green)"/>
+</svg>

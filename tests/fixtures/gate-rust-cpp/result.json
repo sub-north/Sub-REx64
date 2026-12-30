@@ -1,0 +1,1557 @@
+{
+  "gate": "windows-x64-pe-recompile-and-compare",
+  "affinity": 1,
+  "fixture_source": "benchmarks/windows-x64-pe/fixture.c",
+  "fixture_dll": "results/gate-rust-cpp/fixture/fixture_original.dll",
+  "fixture_sha256": "36287c52e2e52f6f9f65f2f9f19c84f0238b24c9b302c5a7e54c52bf1e6639dc",
+  "binaries": {
+    "Original Zword": {
+      "path": "bin/zword.exe",
+      "sha256": "7b59d006ddde480fbe479d2b71cadc3436bd90f24a5974f7249c51035bab1c6e",
+      "size_bytes": 39587840
+    },
+    "SubNano Rust": {
+      "path": "bin/zword-rewrite.exe",
+      "sha256": "f3dafbbb0fe549af14b15e34177537d456b8c7849e44f4d145090ce567fed892",
+      "size_bytes": 474624
+    },
+    "SubNano C++": {
+      "path": "bin/subnano-cpp.exe",
+      "sha256": "04474dce668b2e3e62a6bfbc608b84151adf3659c18a2883cf2ed26720c52568",
+      "size_bytes": 326656
+    }
+  },
+  "behavior": {
+    "Original Zword": [
+      {
+        "function": "zAdd",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563"
+      },
+      {
+        "function": "zMix",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729"
+      },
+      {
+        "function": "zSumTo",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 6,
+        "mismatches": [],
+        "text_sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72"
+      },
+      {
+        "function": "zLoop",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488"
+      },
+      {
+        "function": "zSwitch",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 7,
+        "mismatches": [],
+        "text_sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8"
+      },
+      {
+        "function": "zStore",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20"
+      }
+    ],
+    "Original Zword__passed": true,
+    "SubNano Rust": [
+      {
+        "function": "zAdd",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c"
+      },
+      {
+        "function": "zMix",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e"
+      },
+      {
+        "function": "zSumTo",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 6,
+        "mismatches": [],
+        "text_sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd"
+      },
+      {
+        "function": "zLoop",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d"
+      },
+      {
+        "function": "zSwitch",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 7,
+        "mismatches": [],
+        "text_sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5"
+      },
+      {
+        "function": "zStore",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98"
+      }
+    ],
+    "SubNano Rust__passed": true,
+    "SubNano C++": [
+      {
+        "function": "zAdd",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d"
+      },
+      {
+        "function": "zMix",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197"
+      },
+      {
+        "function": "zSumTo",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 6,
+        "mismatches": [],
+        "text_sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97"
+      },
+      {
+        "function": "zLoop",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870"
+      },
+      {
+        "function": "zSwitch",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 7,
+        "mismatches": [],
+        "text_sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001"
+      },
+      {
+        "function": "zStore",
+        "passed": true,
+        "stage": "compare",
+        "vectors": 5,
+        "mismatches": [],
+        "text_sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850"
+      }
+    ],
+    "SubNano C++__passed": true
+  },
+  "texts": {
+    "Original Zword": {
+      "zAdd": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+      "zMix": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+      "zSumTo": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+      "zLoop": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+      "zSwitch": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+      "zStore": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20"
+    },
+    "SubNano Rust": {
+      "zAdd": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+      "zMix": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+      "zSumTo": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+      "zLoop": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+      "zSwitch": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+      "zStore": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98"
+    },
+    "SubNano C++": {
+      "zAdd": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+      "zMix": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+      "zSumTo": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+      "zLoop": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+      "zSwitch": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+      "zStore": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850"
+    }
+  },
+  "measurements": {
+    "Original Zword": {
+      "zAdd": {
+        "warmups": [
+          {
+            "wall_s": 0.09998330000235,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.015625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+            "trial": 1,
+            "position": 1
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.10785080000641756,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.0390625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+            "trial": 2,
+            "position": 3
+          },
+          {
+            "wall_s": 0.09806250000110595,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.0,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+            "trial": 3,
+            "position": 1
+          },
+          {
+            "wall_s": 0.09195099999487866,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.03515625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+            "trial": 4,
+            "position": 3
+          },
+          {
+            "wall_s": 0.10937810000177706,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.01953125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+            "trial": 5,
+            "position": 1
+          },
+          {
+            "wall_s": 0.1128891999978805,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.00390625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "08de206f91d714f22c3fbe181619a66f86f97ab89bfb426395dff168b0411563",
+            "trial": 6,
+            "position": 3
+          }
+        ]
+      },
+      "zMix": {
+        "warmups": [
+          {
+            "wall_s": 0.10623680000571767,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.0546875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+            "trial": 1,
+            "position": 1
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.09689549999893643,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 4.99609375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+            "trial": 2,
+            "position": 3
+          },
+          {
+            "wall_s": 0.1105392999961623,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.828125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+            "trial": 3,
+            "position": 1
+          },
+          {
+            "wall_s": 0.10638140000082785,
+            "cpu_s": 0.03125,
+            "peak_job_mib": 4.8359375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+            "trial": 4,
+            "position": 3
+          },
+          {
+            "wall_s": 0.10589720000280067,
+            "cpu_s": 0.046875,
+            "peak_job_mib": 4.890625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+            "trial": 5,
+            "position": 1
+          },
+          {
+            "wall_s": 0.10411590000148863,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.98828125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3e87a32921444a45507fa6feffc134dd090d7d55cde83079eb2dd7e54901e729",
+            "trial": 6,
+            "position": 3
+          }
+        ]
+      },
+      "zSumTo": {
+        "warmups": [
+          {
+            "wall_s": 0.11621869999362389,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.09765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+            "trial": 1,
+            "position": 1
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.1054500000027474,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.08984375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+            "trial": 2,
+            "position": 3
+          },
+          {
+            "wall_s": 0.100928699997894,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 4.9921875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+            "trial": 3,
+            "position": 1
+          },
+          {
+            "wall_s": 0.1081664000012097,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.09375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+            "trial": 4,
+            "position": 3
+          },
+          {
+            "wall_s": 0.1000385000006645,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.15234375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+            "trial": 5,
+            "position": 1
+          },
+          {
+            "wall_s": 0.10760589999699732,
+            "cpu_s": 0.046875,
+            "peak_job_mib": 5.1015625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "83235555e88dd605644569601f8a758dd4d1c512fb63b2e4ccb24834997cfb72",
+            "trial": 6,
+            "position": 3
+          }
+        ]
+      },
+      "zLoop": {
+        "warmups": [
+          {
+            "wall_s": 0.11038330000155838,
+            "cpu_s": 0.09375,
+            "peak_job_mib": 5.06640625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+            "trial": 1,
+            "position": 1
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.11957030000485247,
+            "cpu_s": 0.03125,
+            "peak_job_mib": 4.96484375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+            "trial": 2,
+            "position": 3
+          },
+          {
+            "wall_s": 0.1514231999972253,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 4.97265625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+            "trial": 3,
+            "position": 1
+          },
+          {
+            "wall_s": 0.09579450000455836,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.9375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+            "trial": 4,
+            "position": 3
+          },
+          {
+            "wall_s": 0.09878439999738475,
+            "cpu_s": 0.03125,
+            "peak_job_mib": 5.0234375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+            "trial": 5,
+            "position": 1
+          },
+          {
+            "wall_s": 0.11164149999967776,
+            "cpu_s": 0.046875,
+            "peak_job_mib": 5.01171875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "71ec0c374371e8d19e2119a993477368af6374ae9b1de01e00715cdb31d4e488",
+            "trial": 6,
+            "position": 3
+          }
+        ]
+      },
+      "zSwitch": {
+        "warmups": [
+          {
+            "wall_s": 0.10302080000110436,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.89453125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+            "trial": 1,
+            "position": 1
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.09459509999578586,
+            "cpu_s": 0.046875,
+            "peak_job_mib": 5.09765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+            "trial": 2,
+            "position": 3
+          },
+          {
+            "wall_s": 0.09865870000066934,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.97265625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+            "trial": 3,
+            "position": 1
+          },
+          {
+            "wall_s": 0.10917260000132956,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 4.98046875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+            "trial": 4,
+            "position": 3
+          },
+          {
+            "wall_s": 0.1122756999975536,
+            "cpu_s": 0.078125,
+            "peak_job_mib": 5.03125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+            "trial": 5,
+            "position": 1
+          },
+          {
+            "wall_s": 0.11049669999920297,
+            "cpu_s": 0.046875,
+            "peak_job_mib": 5.0078125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "74c9ec7e897d5e298a6fb36ab9f3c11d16aee367bbca000d20095d44e53e3ed8",
+            "trial": 6,
+            "position": 3
+          }
+        ]
+      },
+      "zStore": {
+        "warmups": [
+          {
+            "wall_s": 0.10846440000022994,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.84765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20",
+            "trial": 1,
+            "position": 1
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.09858410000015283,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.04296875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20",
+            "trial": 2,
+            "position": 3
+          },
+          {
+            "wall_s": 0.09955940000509145,
+            "cpu_s": 0.09375,
+            "peak_job_mib": 5.0546875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20",
+            "trial": 3,
+            "position": 1
+          },
+          {
+            "wall_s": 0.09299800000007963,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 4.95703125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20",
+            "trial": 4,
+            "position": 3
+          },
+          {
+            "wall_s": 0.10065649999887682,
+            "cpu_s": 0.0625,
+            "peak_job_mib": 5.05078125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20",
+            "trial": 5,
+            "position": 1
+          },
+          {
+            "wall_s": 0.09216010000091046,
+            "cpu_s": 0.046875,
+            "peak_job_mib": 5.04296875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "f38674e8a0c06b127c8d46f20a8fb3a48a337c1a3f40748e843945b98e732b20",
+            "trial": 6,
+            "position": 3
+          }
+        ]
+      }
+    },
+    "SubNano Rust": {
+      "zAdd": {
+        "warmups": [
+          {
+            "wall_s": 0.01578670000162674,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+            "trial": 1,
+            "position": 2
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.016044399999373127,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5859375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+            "trial": 2,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015316899996832944,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.57421875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+            "trial": 3,
+            "position": 2
+          },
+          {
+            "wall_s": 0.013838799997756723,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.58203125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+            "trial": 4,
+            "position": 2
+          },
+          {
+            "wall_s": 0.018636099994182587,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.54296875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+            "trial": 5,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015688600004068576,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.54296875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "3c46240634eb9933cabcc5445d35083d785221f3fafe3d068770facfe753fe6c",
+            "trial": 6,
+            "position": 2
+          }
+        ]
+      },
+      "zMix": {
+        "warmups": [
+          {
+            "wall_s": 0.017009600000164937,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.58203125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+            "trial": 1,
+            "position": 2
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.017087600004742853,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.53515625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+            "trial": 2,
+            "position": 2
+          },
+          {
+            "wall_s": 0.018238500000734348,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.54296875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+            "trial": 3,
+            "position": 2
+          },
+          {
+            "wall_s": 0.014359000000695232,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5703125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+            "trial": 4,
+            "position": 2
+          },
+          {
+            "wall_s": 0.01531280000199331,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.578125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+            "trial": 5,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015332199996919371,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.59765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "d42e4d349cece858282e0c1bc469892f742589baaed9f8c5c8662bf4b11eae1e",
+            "trial": 6,
+            "position": 2
+          }
+        ]
+      },
+      "zSumTo": {
+        "warmups": [
+          {
+            "wall_s": 0.020333899999968708,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.546875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+            "trial": 1,
+            "position": 2
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.02083229999698233,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.51953125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+            "trial": 2,
+            "position": 2
+          },
+          {
+            "wall_s": 0.016396200000599492,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.56640625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+            "trial": 3,
+            "position": 2
+          },
+          {
+            "wall_s": 0.01606519999768352,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.5390625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+            "trial": 4,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015392299996165093,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.58203125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+            "trial": 5,
+            "position": 2
+          },
+          {
+            "wall_s": 0.01880659999733325,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "4a6bea4d302ea6ec2fad80c6f4bf3f9e4ff5874d82fb342fcdae1272989657cd",
+            "trial": 6,
+            "position": 2
+          }
+        ]
+      },
+      "zLoop": {
+        "warmups": [
+          {
+            "wall_s": 0.01701830000092741,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5703125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+            "trial": 1,
+            "position": 2
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.016987700000754558,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.58203125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+            "trial": 2,
+            "position": 2
+          },
+          {
+            "wall_s": 0.0181802000006428,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.515625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+            "trial": 3,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015260000000125729,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.58203125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+            "trial": 4,
+            "position": 2
+          },
+          {
+            "wall_s": 0.016605799995886628,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.578125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+            "trial": 5,
+            "position": 2
+          },
+          {
+            "wall_s": 0.0152791000000434,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.58203125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "2bc0f0aac2a5a39aea984e9ff004699c9db90c4e1c9447f75ed8957e388ee09d",
+            "trial": 6,
+            "position": 2
+          }
+        ]
+      },
+      "zSwitch": {
+        "warmups": [
+          {
+            "wall_s": 0.015153300002566539,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5859375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+            "trial": 1,
+            "position": 2
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.01774209999712184,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+            "trial": 2,
+            "position": 2
+          },
+          {
+            "wall_s": 0.01709819999814499,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.5625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+            "trial": 3,
+            "position": 2
+          },
+          {
+            "wall_s": 0.10619620000215946,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.578125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+            "trial": 4,
+            "position": 2
+          },
+          {
+            "wall_s": 0.018749299997580238,
+            "cpu_s": 0.0,
+            "peak_job_mib": 2.55078125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+            "trial": 5,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015747299999929965,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.59375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6b748d10b93ef25c40cfe9f45db547a379af924c764b0bb0b05fb7942ee292d5",
+            "trial": 6,
+            "position": 2
+          }
+        ]
+      },
+      "zStore": {
+        "warmups": [
+          {
+            "wall_s": 0.017496899999969173,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5859375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98",
+            "trial": 1,
+            "position": 2
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.015361899997515138,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.4921875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98",
+            "trial": 2,
+            "position": 2
+          },
+          {
+            "wall_s": 0.014862500000162981,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.578125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98",
+            "trial": 3,
+            "position": 2
+          },
+          {
+            "wall_s": 0.016761699997005053,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.49609375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98",
+            "trial": 4,
+            "position": 2
+          },
+          {
+            "wall_s": 0.015098299998498987,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.5625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98",
+            "trial": 5,
+            "position": 2
+          },
+          {
+            "wall_s": 0.014628500000981148,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 2.58984375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "6127665010995050fee3a1a5da4789a205d9efad1ce637ff76f46e5cffd4cc98",
+            "trial": 6,
+            "position": 2
+          }
+        ]
+      }
+    },
+    "SubNano C++": {
+      "zAdd": {
+        "warmups": [
+          {
+            "wall_s": 0.015212599995720666,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.12890625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+            "trial": 1,
+            "position": 3
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.016431299998657778,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.1015625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+            "trial": 2,
+            "position": 1
+          },
+          {
+            "wall_s": 0.015710699997725897,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.14453125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+            "trial": 3,
+            "position": 3
+          },
+          {
+            "wall_s": 0.016298300004564226,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.1015625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+            "trial": 4,
+            "position": 1
+          },
+          {
+            "wall_s": 0.015094800000952091,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.140625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+            "trial": 5,
+            "position": 3
+          },
+          {
+            "wall_s": 0.014531900000292808,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.1328125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "54d8f6886a489bcf7b2bfa0d605c7f0a47b9fa373f13cb6d5d066cabda4e8d2d",
+            "trial": 6,
+            "position": 1
+          }
+        ]
+      },
+      "zMix": {
+        "warmups": [
+          {
+            "wall_s": 0.016496899996127468,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.12890625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+            "trial": 1,
+            "position": 3
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.01690729999972973,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.09765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+            "trial": 2,
+            "position": 1
+          },
+          {
+            "wall_s": 0.015110400003322866,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.1328125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+            "trial": 3,
+            "position": 3
+          },
+          {
+            "wall_s": 0.014527100000123028,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.13671875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+            "trial": 4,
+            "position": 1
+          },
+          {
+            "wall_s": 0.016402599998400547,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.0859375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+            "trial": 5,
+            "position": 3
+          },
+          {
+            "wall_s": 0.014863500000501517,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.1484375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "43c4da2a231e15f987d30a0ec5462934de7823205a25414709e81ab648899197",
+            "trial": 6,
+            "position": 1
+          }
+        ]
+      },
+      "zSumTo": {
+        "warmups": [
+          {
+            "wall_s": 0.02080559999740217,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.1328125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+            "trial": 1,
+            "position": 3
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.017126099999586586,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.140625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+            "trial": 2,
+            "position": 1
+          },
+          {
+            "wall_s": 0.016405700000177603,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.13671875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+            "trial": 3,
+            "position": 3
+          },
+          {
+            "wall_s": 0.019686100000399165,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.09765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+            "trial": 4,
+            "position": 1
+          },
+          {
+            "wall_s": 0.014429299997573253,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.12109375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+            "trial": 5,
+            "position": 3
+          },
+          {
+            "wall_s": 0.014433299998927396,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.13671875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "ee35e7e44840f2a165356d4785c721949ef868caa499d9364d1de4d13ad32b97",
+            "trial": 6,
+            "position": 1
+          }
+        ]
+      },
+      "zLoop": {
+        "warmups": [
+          {
+            "wall_s": 0.015836599995964207,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.1484375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+            "trial": 1,
+            "position": 3
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.016145900000992697,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.1484375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+            "trial": 2,
+            "position": 1
+          },
+          {
+            "wall_s": 0.01701870000397321,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.13671875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+            "trial": 3,
+            "position": 3
+          },
+          {
+            "wall_s": 0.016183399995497894,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.1484375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+            "trial": 4,
+            "position": 1
+          },
+          {
+            "wall_s": 0.015766299999086186,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.15625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+            "trial": 5,
+            "position": 3
+          },
+          {
+            "wall_s": 0.015234300000884105,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.140625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "03f613790ed8ea317b464ef968b1527dafb061dfe69c0b73d3c77c94e3e45870",
+            "trial": 6,
+            "position": 1
+          }
+        ]
+      },
+      "zSwitch": {
+        "warmups": [
+          {
+            "wall_s": 0.015660399993066676,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.12109375,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+            "trial": 1,
+            "position": 3
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.017576500002178364,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+            "trial": 2,
+            "position": 1
+          },
+          {
+            "wall_s": 0.015141999996558297,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.10546875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+            "trial": 3,
+            "position": 3
+          },
+          {
+            "wall_s": 0.01557400000456255,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.1328125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+            "trial": 4,
+            "position": 1
+          },
+          {
+            "wall_s": 0.019011999997019302,
+            "cpu_s": 0.0,
+            "peak_job_mib": 3.12890625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+            "trial": 5,
+            "position": 3
+          },
+          {
+            "wall_s": 0.016299200004141312,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.13671875,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "848ffdd09d694e770a357e89e24eb070299b75627cb0c0cac44ec020b7a42001",
+            "trial": 6,
+            "position": 1
+          }
+        ]
+      },
+      "zStore": {
+        "warmups": [
+          {
+            "wall_s": 0.0147103999988758,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.09765625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850",
+            "trial": 1,
+            "position": 3
+          }
+        ],
+        "measured": [
+          {
+            "wall_s": 0.014868500002194196,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.1328125,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850",
+            "trial": 2,
+            "position": 1
+          },
+          {
+            "wall_s": 0.014578299997083377,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.140625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850",
+            "trial": 3,
+            "position": 3
+          },
+          {
+            "wall_s": 0.014157300000078976,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.140625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850",
+            "trial": 4,
+            "position": 1
+          },
+          {
+            "wall_s": 0.014985300003900193,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.140625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850",
+            "trial": 5,
+            "position": 3
+          },
+          {
+            "wall_s": 0.01478040000074543,
+            "cpu_s": 0.015625,
+            "peak_job_mib": 3.12890625,
+            "processes": 2,
+            "returncode": 0,
+            "sha256": "35100f0959af5efa12ad7db22dcb500222408bd4644ef11ea6446866d241d850",
+            "trial": 6,
+            "position": 1
+          }
+        ]
+      }
+    }
+  },
+  "summary": {
+    "Original Zword": {
+      "per_function": {
+        "zAdd": {
+          "median_wall_s": 0.10785080000641756,
+          "median_cpu_s": 0.0625,
+          "max_peak_job_mib": 5.0390625,
+          "median_processes": 2
+        },
+        "zMix": {
+          "median_wall_s": 0.10589720000280067,
+          "median_cpu_s": 0.0625,
+          "max_peak_job_mib": 4.99609375,
+          "median_processes": 2
+        },
+        "zSumTo": {
+          "median_wall_s": 0.1054500000027474,
+          "median_cpu_s": 0.078125,
+          "max_peak_job_mib": 5.15234375,
+          "median_processes": 2
+        },
+        "zLoop": {
+          "median_wall_s": 0.11164149999967776,
+          "median_cpu_s": 0.046875,
+          "max_peak_job_mib": 5.0234375,
+          "median_processes": 2
+        },
+        "zSwitch": {
+          "median_wall_s": 0.10917260000132956,
+          "median_cpu_s": 0.0625,
+          "max_peak_job_mib": 5.09765625,
+          "median_processes": 2
+        },
+        "zStore": {
+          "median_wall_s": 0.09858410000015283,
+          "median_cpu_s": 0.0625,
+          "max_peak_job_mib": 5.0546875,
+          "median_processes": 2
+        }
+      },
+      "total": {
+        "median_total_wall_s": 0.6385962000131258,
+        "median_total_cpu_s": 0.375,
+        "max_peak_job_mib": 5.15234375
+      }
+    },
+    "SubNano Rust": {
+      "per_function": {
+        "zAdd": {
+          "median_wall_s": 0.015688600004068576,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 2.5859375,
+          "median_processes": 2
+        },
+        "zMix": {
+          "median_wall_s": 0.015332199996919371,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 2.59765625,
+          "median_processes": 2
+        },
+        "zSumTo": {
+          "median_wall_s": 0.016396200000599492,
+          "median_cpu_s": 0.0,
+          "max_peak_job_mib": 2.58203125,
+          "median_processes": 2
+        },
+        "zLoop": {
+          "median_wall_s": 0.016605799995886628,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 2.58203125,
+          "median_processes": 2
+        },
+        "zSwitch": {
+          "median_wall_s": 0.01774209999712184,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 2.59375,
+          "median_processes": 2
+        },
+        "zStore": {
+          "median_wall_s": 0.015098299998498987,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 2.58984375,
+          "median_processes": 2
+        }
+      },
+      "total": {
+        "median_total_wall_s": 0.0968631999930949,
+        "median_total_cpu_s": 0.078125,
+        "max_peak_job_mib": 2.59765625
+      }
+    },
+    "SubNano C++": {
+      "per_function": {
+        "zAdd": {
+          "median_wall_s": 0.015710699997725897,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 3.14453125,
+          "median_processes": 2
+        },
+        "zMix": {
+          "median_wall_s": 0.015110400003322866,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 3.1484375,
+          "median_processes": 2
+        },
+        "zSumTo": {
+          "median_wall_s": 0.016405700000177603,
+          "median_cpu_s": 0.0,
+          "max_peak_job_mib": 3.140625,
+          "median_processes": 2
+        },
+        "zLoop": {
+          "median_wall_s": 0.016145900000992697,
+          "median_cpu_s": 0.0,
+          "max_peak_job_mib": 3.15625,
+          "median_processes": 2
+        },
+        "zSwitch": {
+          "median_wall_s": 0.016299200004141312,
+          "median_cpu_s": 0.0,
+          "max_peak_job_mib": 3.13671875,
+          "median_processes": 2
+        },
+        "zStore": {
+          "median_wall_s": 0.01478040000074543,
+          "median_cpu_s": 0.015625,
+          "max_peak_job_mib": 3.140625,
+          "median_processes": 2
+        }
+      },
+      "total": {
+        "median_total_wall_s": 0.0944523000071058,
+        "median_total_cpu_s": 0.046875,
+        "max_peak_job_mib": 3.15625
+      }
+    }
+  },
+  "passed": true,
+  "texts_identical": {
+    "SubNano Rust": false,
+    "SubNano C++": false
+  },
+  "ratios": {
+    "SubNano Rust": {
+      "wall": 0.15168145377486425,
+      "cpu": 0.20833333333333334,
+      "memory": 0.5041698256254739,
+      "size": 0.011989136057941024
+    },
+    "SubNano C++": {
+      "wall": 0.14790614163561328,
+      "cpu": 0.125,
+      "memory": 0.6125852918877938,
+      "size": 0.008251422659079152
+    }
+  }
+}

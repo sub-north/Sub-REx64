@@ -1287,29 +1287,15 @@ mod tests {
 
     #[test]
     fn reproduces_archived_selection_json() {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(3)
-            .expect("workspace root");
-        let archived_gate = workspace_root
-            .join(r"archive\publish-snapshots\subnano-ultra-publish\results\gate-rust-cpp\result.json");
-        let expected_selection_path = workspace_root.join(r"repos\zword\subnano\selection.json");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/gate-rust-cpp");
+        let archived_gate = fixture_dir.join("result.json");
+        let expected_selection_path = fixture_dir.join("selection.json");
 
-        if !archived_gate.is_file() || !expected_selection_path.is_file() {
-            eprintln!(
-                "skipping archived parity test; missing gate={} ({}) or selection={} ({})",
-                archived_gate.display(),
-                archived_gate.is_file(),
-                expected_selection_path.display(),
-                expected_selection_path.is_file()
-            );
-            return;
-        }
-
-        let gate = GateResult::from_file(&archived_gate).expect("parse archived gate");
-        let expected =
-            SelectionTable::from_file(&expected_selection_path).expect("parse expected selection");
-        let gate_sha = sha256_file(&archived_gate).expect("hash archived gate");
+        let gate = GateResult::from_file(&archived_gate).expect("parse committed gate fixture");
+        let expected = SelectionTable::from_file(&expected_selection_path)
+            .expect("parse committed selection fixture");
+        let gate_sha = sha256_file(&archived_gate).expect("hash gate fixture");
 
         let actual = select_implementations(
             &gate,
@@ -1372,14 +1358,11 @@ mod tests {
             assert_eq!(a.rejected, e.rejected);
         }
 
-        let expected_inc_path =
-            workspace_root.join(r"repos\zword\subnano\cpp\selection_table.inc");
-        if expected_inc_path.is_file() {
-            let expected_inc = fs::read_to_string(&expected_inc_path)
-                .expect("read selection_table.inc")
-                .replace("\r\n", "\n");
-            assert_eq!(render_selection_table_inc(&actual), expected_inc);
-        }
+        let expected_inc_path = fixture_dir.join("selection_table.inc");
+        let expected_inc = fs::read_to_string(&expected_inc_path)
+            .expect("read committed selection_table.inc")
+            .replace("\r\n", "\n");
+        assert_eq!(render_selection_table_inc(&actual), expected_inc);
     }
 
     #[test]

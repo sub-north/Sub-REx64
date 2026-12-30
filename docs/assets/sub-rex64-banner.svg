@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 200" width="1200" height="200" role="img" aria-labelledby="title desc">
+  <title id="title">Sub-REx64</title>
+  <desc id="desc">Native reverse engineering and evidence-gated multi-agent orchestration in Rust.</desc>
+  <defs>
+    <linearGradient id="silver" x2="0" y2="1"><stop stop-color="#f5f6fb"/><stop offset=".55" stop-color="#c9c9d5"/><stop offset="1" stop-color="#a4a3b5"/></linearGradient>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#0c0a14"/><stop offset="1" stop-color="#261735"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="1198" height="198" rx="20" fill="url(#bg)" stroke="#634b78"/>
+  <rect x="44" y="38" width="5" height="124" rx="2.5" fill="#a259ff"/>
+  <text x="74" y="106" font-family="Segoe UI, Arial, sans-serif" font-size="74" font-weight="700" fill="url(#silver)">Sub-REx64</text>
+  <text x="78" y="152" font-family="Segoe UI, Arial, sans-serif" font-size="24" fill="#e0dce8">Native reverse engineering &amp; evidence-gated multi-agent orchestration</text>
+  <rect x="904" y="48" width="252" height="42" rx="10" fill="#2d1b4e" stroke="#5a3d8a"/>
+  <text x="1030" y="75" text-anchor="middle" font-family="Consolas, monospace" font-size="19" font-weight="700" fill="#c48cff">v0.2.0 · Rust · GPUI</text>
+  <rect x="904" y="102" width="252" height="42" rx="10" fill="#1a1229" stroke="#3a285c"/>
+  <text x="1030" y="129" text-anchor="middle" font-family="Consolas, monospace" font-size="16" fill="#a598be">Apache-2.0 · Windows x64</text>
+</svg>

@@ -198,14 +198,17 @@ impl ZwordConfig {
     /// Resolve `zword.exe` using priority:
     /// 1. `explicit` path (if provided)
     /// 2. `ZWORD_BIN` environment variable
-    /// 3. [`DEFAULT_ZWORD_BIN`] (`zword.exe` on `PATH`)
-    /// 4. `PATH` lookup for `zword.exe` / `zword`
+    /// 3. Beside the running executable (`zword.exe`, then `zword/zword.exe` for bundled archives)
+    /// 4. [`DEFAULT_ZWORD_BIN`] (`zword.exe` in the current directory if present)
+    /// 5. `PATH` lookup for `zword.exe` / `zword`
     pub fn resolve(explicit: Option<&Path>) -> Self {
         let env_bin = std::env::var_os(ZWORD_BIN_ENV);
         let path_env = std::env::var_os("PATH");
-        let bin_path = resolve_bin_path(
+        let exe_dir = current_exe_dir();
+        let bin_path = resolve_zword_with_exe_dir(
             explicit,
             env_bin.as_deref(),
+            exe_dir.as_deref(),
             Path::new(DEFAULT_ZWORD_BIN),
             path_env.as_deref(),
             |p| p.is_file(),
@@ -303,6 +306,13 @@ fn zword_binary_names() -> &'static [&'static str] {
     }
 }
 
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
 /// Pure, side-effect-free binary path resolver (tested without mutating process env).
 fn resolve_bin_path<F>(
     explicit: Option<&Path>,
@@ -338,6 +348,47 @@ where
         }
     }
     default_path.to_path_buf()
+}
+
+/// Same resolution order as [`resolve_bin_path`], with bundled Zword locations
+/// next to the executable (`<exe_dir>/zword.exe` and `<exe_dir>/zword/zword.exe`)
+/// checked after `ZWORD_BIN` and before `default_path` / `PATH`.
+fn resolve_zword_with_exe_dir<F>(
+    explicit: Option<&Path>,
+    env_bin: Option<&OsStr>,
+    exe_dir: Option<&Path>,
+    default_path: &Path,
+    path_env: Option<&OsStr>,
+    mut exists: F,
+) -> PathBuf
+where
+    F: FnMut(&Path) -> bool,
+{
+    if let Some(p) = explicit
+        && !p.as_os_str().is_empty()
+    {
+        return p.to_path_buf();
+    }
+    if let Some(env_val) = env_bin
+        && !env_val.is_empty()
+    {
+        return PathBuf::from(env_val);
+    }
+    if let Some(dir) = exe_dir {
+        for candidate in bundled_zword_candidates(dir) {
+            if exists(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    resolve_bin_path(None, None, default_path, path_env, exists)
+}
+
+fn bundled_zword_candidates(exe_dir: &Path) -> [PathBuf; 2] {
+    [
+        exe_dir.join(zword_binary_names()[0]),
+        exe_dir.join("zword").join(zword_binary_names()[0]),
+    ]
 }
 
 /// Detect Zword's Windows ACL confidentiality rejection message.
@@ -2080,6 +2131,52 @@ mod tests {
     }
 
     #[test]
+    fn resolve_zword_finds_bundled_layout_without_cwd_or_env() {
+        let exe_dir = Path::new(r"C:\tools\Sub-REx64");
+        let sub = exe_dir.join("zword").join("zword.exe");
+        let flat = exe_dir.join("zword.exe");
+        let cwd_default = Path::new("zword.exe");
+
+        // Nested `zword/zword.exe` found when neither explicit nor ZWORD_BIN is set.
+        assert_eq!(
+            resolve_zword_with_exe_dir(None, None, Some(exe_dir), cwd_default, None, |p| p == sub),
+            sub
+        );
+        // Flat beside-exe binary wins over nested when both exist.
+        assert_eq!(
+            resolve_zword_with_exe_dir(None, None, Some(exe_dir), cwd_default, None, |p| p == flat || p == sub),
+            flat
+        );
+        // ZWORD_BIN wins over bundled locations.
+        let env_bin = PathBuf::from(r"C:\custom\zword.exe");
+        assert_eq!(
+            resolve_zword_with_exe_dir(
+                None,
+                Some(env_bin.as_os_str()),
+                Some(exe_dir),
+                cwd_default,
+                None,
+                |p| p == sub
+            ),
+            env_bin
+        );
+        // Falls back to PATH when bundled locations do not exist.
+        let path_env = OsStr::new(r"C:\onpath");
+        let on_path = PathBuf::from(r"C:\onpath").join("zword.exe");
+        assert_eq!(
+            resolve_zword_with_exe_dir(
+                None,
+                None,
+                Some(exe_dir),
+                cwd_default,
+                Some(path_env),
+                |p| p == on_path
+            ),
+            on_path
+        );
+    }
+
+    #[test]
     fn sha256_matches_known_vector() {
         assert_eq!(
             sha256_bytes(b"abc"),
@@ -2232,7 +2329,7 @@ mod tests {
     #[test]
     fn acl_rejection_detector_matches_zword_message() {
         assert!(is_acl_rejection(
-            r"generated output path C:\Users\user\AppData: Windows path grants replacement rights to another principal"
+            r"generated output path C:\Users\Alice\AppData: Windows path grants replacement rights to another principal"
         ));
         assert!(!is_acl_rejection("file not found"));
     }
@@ -2389,14 +2486,14 @@ mod tests {
         let target = std::env::var_os("ZWORD_SMOKE_TARGET")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(
-                    r"C:\Users\user\Documents\. .nano-rust\zword-bench\gate-ultra-integration\fixture\fixture_original.dll",
-                )
+                PathBuf::from("fixture_original.dll")
             });
         let engine = PeEngine::new(ZwordConfig::resolve(None).with_store_dir(store_dir));
-        if !engine.is_available() || !target.is_file() {
-            return;
-        }
+        assert!(
+            engine.is_available(),
+            "ZWORD_SMOKE_STORE set but zword binary not found (set ZWORD_BIN or PATH)"
+        );
+        assert!(target.is_file(), "smoke target DLL not found: {}", target.display());
         let ver = engine.version().expect("zword --version");
         assert!(ver.starts_with("zword "));
         let insp = engine.inspect(&target).expect("inspect");

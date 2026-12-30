@@ -1,0 +1,121 @@
+Sub-REx64
+Copyright (c) 2026 Sub-REx64 contributors (sub-north)
+Licensed under the Apache License, Version 2.0 (the "License").
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied.
+
+========================================================================
+Upstream license preservation
+========================================================================
+
+The LICENSE file accompanying this project carries the copyright notice:
+
+    Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This notice is preserved intentionally and must not be removed. Sub-REx64's
+Rust controller and portions of its UI are derived from or rewritten from
+NVIDIA's open-source Nanolize project under the Apache License, Version 2.0.
+Sub-REx64's own additions and modifications are likewise released under the
+Apache License, Version 2.0.
+
+========================================================================
+1. NVIDIA Nanolize (NVlabs/nanolize)
+========================================================================
+
+- Project: Nanolize — Evidence-backed code simplification tools for coding agents
+- Upstream: https://github.com/NVlabs/nanolize
+- Homepage / docs: https://nvlabs.github.io/nanolize/ and https://nvlabs.github.io/nanolize/doc/
+- Paper referenced: "Nanolize Code with Agents", https://arxiv.org/abs/2612.10354
+- Copyright: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+- License: Apache License, Version 2.0 (SPDX: Apache-2.0)
+
+Material derived from Nanolize includes:
+- Controller domain model, scope rules, frozen check semantics, and operation
+  catalog contract reimplemented in native Rust (`rust/src/`), with the
+  `operation_contract_digest` of `86d44433067e9d6d315844ef14e35788f0ea18c60383eb4071199ad978db88c4`
+  preserved for the 51-operation catalog.
+- Frozen CLI contract harness `tests/frozen/cli_contract.py` and test fixture
+  `examples/capability_project` (verification data, not shipped implementation).
+- Embedded dashboard HTML/CSS/JS assets in `rust/assets/` carrying upstream
+  copyright and `SPDX-License-Identifier: Apache-2.0` headers (e.g.
+  `run-overview.*`, `run-dashboard.*`, `run-flow.*`, `run-sky.js`, `viewer.*`,
+  `trajectory.*`, `theme-assets.css`).
+
+Embedded fonts inside `rust/assets/theme-assets.css` (data URLs used by the
+local HTML dashboard, not by the GPUI native window itself):
+- Source Serif 4 (`@fontsource-variable/source-serif-4` 5.3.1) — Google Inc.
+- DM Sans (`@fontsource-variable/dm-sans` 5.3.0) — Copyright 2014 The DM Sans
+  Project Authors (https://github.com/googlefonts/dm-fonts)
+- Geist Mono (`@fontsource-variable/geist-mono` 5.3.0) — Copyright 2024 The
+  Geist Project Authors (https://github.com/vercel/geist-font.git)
+These fonts are licensed under the SIL Open Font License, Version 1.1 (OFL-1.1).
+Full OFL license texts and copyright statements are provided in
+`rust/assets/theme-fonts-LICENSE.txt` in this repository and at
+`licenses/theme-fonts-LICENSE.txt` in binary release archives.
+
+========================================================================
+2. Zword (sai2fast/zword) and SubNano experiments
+========================================================================
+
+- Project: Zword — reverse engineering engine built for AI agents (CLI + MCP server)
+- Upstream: https://github.com/sai2fast/zword
+- Copyright: Zword upstream contributors
+- License: Apache License, Version 2.0 (SPDX: Apache-2.0)
+
+Bundled `zword/` binaries (`zword.exe`, `zword-mcp.exe`) and the published
+`Sub-REx64-Zword-fork-v0.2.0-source.zip` are MODIFIED DERIVATIVE WORKS of Zword
+based on upstream snapshot commit `4d673c9e62317a427e9fc52c3e2df7061a020b94`
+(package version `0.1.0` preview). Modifications (VEX.128 moves/logic, integer
+lane/shuffle lifts, VEX float/FMA/compare/conversion lifting and `Effect::X86FloatVector`
+plumbing, and the `subset-sweep` command) were made by the Sub-REx64 maintainers
+in December 2026 and are released under the same Apache-2.0 license.
+
+Zword's own `LICENSE`, upstream `README.md` and `CHANGELOG.md`,
+`THIRD-PARTY-NOTICES.txt` (covering 214 locked Cargo packages and the Rust
+standard library), and `FORK-NOTICES.md` (complete list of 17 modified/added
+`.rs` files with SHA-256 digests, fork binary SHA-256s, and limitations) are
+distributed with the bundled Zword binaries and inside the fork source archive.
+
+`benchmarks/windows-x64-pe/fixture.c` is byte-identical to Zword's upstream
+synthetic gate fixture (`benchmarks/windows-x64-pe/fixture.c`, Apache-2.0).
+
+`rust/src/pe_gate.rs` and related PE benchmark/selection modules are a native
+Rust port of Zword's `subnano/` Python scripts (`select.py`, `recursive.py`,
+`build.py`, `pipeline.py`) and `benchmarks/windows-x64-pe/gate.py` (Apache-2.0).
+
+========================================================================
+3. GPUI, GPUI Kit, and Rust crate dependencies
+========================================================================
+
+- GPUI Kit (`gpui-kit`, `gpui-base`, `gpui-component`, `gpui-kit-assets` 1.2.0):
+  https://github.com/longbridge/gpui-kit — Apache-2.0 (Longbridge / Jason Lee and contributors).
+- GPUI (`gpui` 0.3.0): https://github.com/zed-industries/gpui — Apache-2.0 (Zed Industries and contributors).
+- Additional UI components include AccessKit (MIT OR Apache-2.0), taffy (MIT,
+  DioxusLabs), image (MIT OR Apache-2.0), and rav1e (BSD-2-Clause, Xiph.Org —
+  with the Alliance for Open Media Patent License 1.0 `PATENTS` grant reproduced
+  in `THIRD-PARTY-NOTICES-sub-rex64-gpui.txt`).
+- `ryu` is dual-licensed `Apache-2.0 OR BSL-1.0`; Sub-REx64 elects `Apache-2.0`.
+- `xxhash-rust` is licensed `BSL-1.0` (Boost Software License 1.0 — permissive,
+  not Business Source License).
+- `option-ext` 0.2.0 (`MPL-2.0`) is reachable only through build-time proc-macro
+  dependencies (`dirs-sys` <- `rust-embed-impl` <- `rust-embed` <- `gpui-kit-assets`)
+  and is not linked into `sub-rex64-gpui.exe`; its license text is included in
+  `THIRD-PARTY-NOTICES-sub-rex64-gpui.txt` conservatively, and its unmodified
+  source is publicly available at https://crates.io/crates/option-ext/0.2.0 and
+  https://github.com/soc/option-ext.
+
+Complete per-package license texts and notices for the exact locked dependency
+versions are provided in:
+- `THIRD-PARTY-NOTICES-sub-nano-rust.txt` (108 Cargo packages; 87 unique documents)
+- `THIRD-PARTY-NOTICES-sub-rex64-gpui.txt` (463 Cargo packages in normal/build
+  closure including build-time proc-macros; 277 unique documents)
+- `zword/THIRD-PARTY-NOTICES.txt` (214 Cargo packages; 159 unique documents)
+
+Regenerate the Sub-REx64 notice files deterministically from the committed
+`Cargo.lock` files using `scripts/generate_third_party_notices.py` (see README
+section "Tests and verification").
